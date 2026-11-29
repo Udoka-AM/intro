@@ -1,0 +1,24 @@
+[package]
+name = "intro-client"
+version = "0.1.0"
+description = "Tachyon Introduction Service v0 client: publish, refill, fetch, recover"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+getrandom.workspace = true
+hex.workspace = true
+intro-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zunker-client.workspace = true
+zunker-core.workspace = true
+
+[dev-dependencies]
+intro-server.workspace = true
+rand.workspace = true
+tokio.workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "intro-cli"
+version = "0.1.0"
+description = "Command line for the Tachyon Introduction Service v0 (testnet prototype)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "intro-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+intro-client.workspace = true
+intro-core.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+zunker-client.workspace = true
+zunker-core.workspace = true
