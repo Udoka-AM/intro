@@ -4,8 +4,6 @@
 use intro_core::epoch::{
     entry_epoch, epoch_end, epoch_of, open_unverified, verify_epoch_entry, EpochStatus,
 };
-use intro_core::pow;
-use intro_core::wire::{Fetch, Request, Response};
 use intro_core::wire_ext::{EpochPublish, ExtRequest, ExtResponse};
 use intro_core::{Handle, IntroKeys, SignedEntry};
 use zunker_client::ServerEntry;
@@ -152,7 +150,8 @@ impl Client {
 
     /// Fetches one fresh epoch-signed address: as [`Client::fetch_address`],
     /// but the entry is checked against the certificate of its epoch, which
-    /// must not be released (SPEC § 21).
+    /// must not be released (SPEC § 21). The receipt is checked as for v0
+    /// (SPEC § 10).
     pub async fn fetch_epoch_address(
         &self,
         handle: &Handle,
@@ -162,35 +161,21 @@ impl Client {
         let hour = (now_secs / 3600) as u32;
         let mut attempts = Vec::new();
         for op in self.operators_for(&hid) {
-            let mut start = [0u8; 8];
-            getrandom::fill(&mut start).expect("OS randomness");
-            let nonce = pow::solve(
-                &op.server_id,
-                &hid,
-                hour,
-                self.pow_bits,
-                u64::from_le_bytes(start),
-            );
-            let req = Request::Fetch(Fetch {
-                handle_id: hid,
-                hour,
-                nonce,
-            });
-            let why = match self.call(op, &req).await {
-                Ok(Response::Address(sealed)) => match open_unverified(handle, &sealed) {
+            let why = match self.fetch_receipted(op, &hid, hour).await {
+                Ok((sealed, receipt)) => match open_unverified(handle, &sealed) {
                     Ok(entry) => match self.verify_epoch_at(op, handle, &entry, hour).await {
                         Ok(()) => {
                             return Ok(Fetched {
                                 entry,
                                 server_id: op.server_id,
+                                receipt,
                             })
                         }
                         Err(e) => format!("invalid entry: {e}"),
                     },
                     Err(e) => format!("invalid entry: {e}"),
                 },
-                Ok(_) => ClientError::BadResponse.to_string(),
-                Err(e) => e.to_string(),
+                Err(why) => why,
             };
             attempts.push((op.server_id, why));
         }

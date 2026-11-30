@@ -144,7 +144,7 @@ impl Server {
         Ok(ExtResponse::EpochInfo(list))
     }
 
-    fn operator_key(&self) -> Result<Option<ed25519_dalek::SigningKey>, ErrorCode> {
+    pub(super) fn operator_key(&self) -> Result<Option<ed25519_dalek::SigningKey>, ErrorCode> {
         self.config
             .operator_signing_key()
             .map_err(|_| ErrorCode::Internal)

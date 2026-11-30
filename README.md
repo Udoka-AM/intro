@@ -66,6 +66,10 @@ What it adds to a self-hosted page:
   are chosen by rendezvous hashing on the handle. When one is down or
   withholding, senders fail over. Double-serving shows up at recovery as
   two first contacts under one `tag_0`.
+- **Receipts.** Every fetch comes with an operator-signed receipt that the
+  sender verifies against the signed list. An operator that serves one entry
+  to two honest senders leaves two receipts that anyone can check, so
+  double-serving is provable, not just inferred (SPEC § 10).
 - **DoS limits.** A per-handle rate limit and a proof of work on every
   fetch.
 - **Recovery from the seed alone.** Addresses are index-based, so a
@@ -109,7 +113,8 @@ scripts/local-demo.sh
 The script:
 
 1. starts two `intro-server`s on loopback;
-2. writes a signed testnet operator list;
+2. writes a signed testnet operator list, with each operator's key (the
+   operators sign a receipt for every fetch);
 3. has Bob generate a seed and publish a batch, which goes to both
    operators with disjoint index ranges;
 4. has Alice and Carol each fetch and verify a fresh address;
@@ -125,7 +130,7 @@ By hand, against real onion services (drop `--insecure-loopback`, and
 ```sh
 cargo build --release
 # Operator
-target/release/intro-server --config server.toml      # listen, server_id, database, pow_bits, rate_*
+target/release/intro-server --config server.toml      # listen, server_id, database, pow_bits, rate_*, operator_key
 # Recipient
 intro-cli keygen --out bob.seed
 intro-cli handle --seed-file bob.seed                 # publish this
@@ -154,6 +159,12 @@ cargo test --workspace
   - `operator_failover`
   - `refill_tops_up`
   - `recovery_reconciliation`
+- **Fetch receipts, end to end** (`crates/intro-client/tests/receipts.rs`):
+  - `honest_fetch_is_receipted`
+  - `double_serving_is_provable`
+  - `colluding_sender_leaves_it_unattributed`
+  - `senders_reject_bad_receipts`
+  - `recipient_cannot_frame_an_operator`
 - **Optional modes, end to end** (`crates/intro-client/tests/public_handles.rs`):
   - `split_honest_flow`
   - `split_double_serve_detected`
@@ -162,7 +173,8 @@ cargo test --workspace
   - `epoch_subkeys_end_to_end`
   - `restore_across_two_rotations`
 - **Vectors:** `cargo test -p intro-core --test vectors` and
-  `--test vectors_public_handles` check `vectors/*.json`.
+  `--test vectors_public_handles` and `--test vectors_receipts` check
+  `vectors/*.json`.
 - **Independent known-answer tests:** `cargo test -p intro-core --test kats`
   runs the exact crates the service uses against official vectors:
   - ML-KEM-768 against NIST ACVP (FIPS 203): key generation from `(d, z)`,
@@ -198,7 +210,7 @@ Vectors are in `vectors/public_handles.json`.
 
 - **Phantom (Udoka-AM)** proposed split mode and epoch subkeys on the
   [forum thread](https://forum.zcashcommunity.com/t/59759), and is
-  specifying operator-signed fetch receipts in issue #2.
+  specified operator-signed fetch receipts (issue #2, § 10).
 - **ZEC.Guide** asked whether rotating a published handle would be enough
   without breaking restore from seed, which led to handle rotation (§ 22)
   and the first-contact-only answer in § 2.

@@ -12,7 +12,7 @@
 //! Status   = 0x03 ‖ version ‖ vk[32] ‖ server_id[32] ‖ issued_hours u32 ‖ sig[64]
 //!
 //! Uploaded = 0x10 ‖ remaining u32
-//! Address  = 0x11 ‖ sealed[1312]
+//! Address  = 0x11 ‖ sealed[1312] ‖ receipt_sig[64]
 //! Status   = 0x12 ‖ next_index u32 ‖ remaining u32 ‖ n u32 ‖ served[n] u32
 //! Error    = 0x1f ‖ code u8
 //! ```
@@ -119,6 +119,10 @@ pub enum ErrorCode {
     TooMany = 9,
     /// The server failed internally.
     Internal = 10,
+    /// The upload repeats an entry this operator already holds or has
+    /// served for the handle, which would let a recipient frame an operator
+    /// for double-serving (SPEC § 10).
+    EntryReused = 11,
     /// Split mode: the upload repeats a slot already held here, which
     /// would reuse a mask (SPEC § 20).
     SlotReused = 12,
@@ -139,6 +143,7 @@ impl ErrorCode {
             8 => IndexOverlap,
             9 => TooMany,
             10 => Internal,
+            11 => EntryReused,
             12 => SlotReused,
             _ => return None,
         })
@@ -153,8 +158,15 @@ pub enum Response {
         /// Unserved entries after the upload.
         remaining: u32,
     },
-    /// A fresh sealed entry, never served before.
-    Address(Box<[u8; SEALED_LEN]>),
+    /// A fresh sealed entry, never served before, and the operator's
+    /// signature on the fetch receipt (SPEC § 10).
+    Address {
+        /// The sealed entry.
+        sealed: Box<[u8; SEALED_LEN]>,
+        /// Ed25519 signature of the fetch receipt under the operator's
+        /// `operator_pubkey` ([`crate::receipt::Receipt`]).
+        receipt_sig: [u8; SIG_LEN],
+    },
     /// The recipient's state.
     Status(StatusInfo),
     /// Refused.
@@ -362,9 +374,13 @@ impl Response {
                 m.extend_from_slice(&remaining.to_le_bytes());
                 m
             }
-            Response::Address(s) => {
+            Response::Address {
+                sealed,
+                receipt_sig,
+            } => {
                 let mut m = vec![0x11];
-                m.extend_from_slice(&s[..]);
+                m.extend_from_slice(&sealed[..]);
+                m.extend_from_slice(receipt_sig);
                 m
             }
             Response::Status(s) => {
@@ -389,7 +405,10 @@ impl Response {
             0x10 => Response::Uploaded {
                 remaining: r.u32()?,
             },
-            0x11 => Response::Address(Box::new(r.arr()?)),
+            0x11 => Response::Address {
+                sealed: Box::new(r.arr()?),
+                receipt_sig: r.arr()?,
+            },
             0x12 => {
                 let next_index = r.u32()?;
                 let remaining = r.u32()?;
@@ -465,7 +484,10 @@ mod tests {
         );
         for resp in [
             Response::Uploaded { remaining: 4 },
-            Response::Address(Box::new(k.sealed_entry(0, 9))),
+            Response::Address {
+                sealed: Box::new(k.sealed_entry(0, 9)),
+                receipt_sig: [7u8; SIG_LEN],
+            },
             Response::Status(StatusInfo {
                 next_index: 8,
                 remaining: 3,

@@ -21,6 +21,7 @@ pub mod hash;
 pub mod kem;
 pub mod params;
 pub mod pow;
+pub mod receipt;
 pub mod recovery;
 pub mod rotation;
 pub mod select;

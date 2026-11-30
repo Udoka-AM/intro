@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use intro_core::handle::handle_id;
 use intro_core::params::SEALED_LEN;
+use intro_core::receipt::entry_digest;
 use intro_core::wire::{ErrorCode, StatusInfo, Upload};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -36,6 +37,11 @@ CREATE TABLE IF NOT EXISTS entries (
     PRIMARY KEY (handle_id, idx)
 );
 CREATE INDEX IF NOT EXISTS unserved ON entries (handle_id, served, idx);
+CREATE TABLE IF NOT EXISTS entry_digests (
+    handle_id BLOB NOT NULL,
+    digest    BLOB NOT NULL,
+    PRIMARY KEY (handle_id, digest)
+);
 CREATE TABLE IF NOT EXISTS pow_seen (
     handle_id BLOB NOT NULL,
     hour      INTEGER NOT NULL,
@@ -60,7 +66,28 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(ext::SCHEMA)?;
+        Self::backfill_digests(&db)?;
         Ok(Store { db: Mutex::new(db) })
+    }
+
+    /// Records the digest of every entry still held, for a database written
+    /// before digests were kept. Served entries had their blob erased, so
+    /// their digests are unknown. SPEC § 10.
+    fn backfill_digests(db: &Connection) -> rusqlite::Result<()> {
+        let mut stmt =
+            db.prepare("SELECT handle_id, sealed FROM entries WHERE sealed IS NOT NULL")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (hid, sealed) in rows {
+            db.execute(
+                "INSERT OR IGNORE INTO entry_digests (handle_id, digest) VALUES (?1, ?2)",
+                params![hid, &entry_digest(&sealed)[..]],
+            )?;
+        }
+        Ok(())
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -70,6 +97,11 @@ impl Store {
     /// Stores a verified upload. Indices must start at or after the
     /// handle's `next_index` (append only), so an index can never be
     /// uploaded twice, and the handle's total stays within `max_entries`.
+    /// Refuses with `EntryReused` an upload that repeats an entry this
+    /// operator holds or has served for the handle, or repeats one within
+    /// itself: the digest of every entry is kept after it is served, so a
+    /// recipient cannot frame an operator for double-serving by uploading
+    /// one entry at two indices (SPEC § 10).
     /// Returns the unserved count. SPEC § Upload.
     pub fn upload(&self, u: &Upload, max_entries: u32) -> Result<u32, ErrorCode> {
         let hid = handle_id(&u.vk);
@@ -108,6 +140,16 @@ impl Store {
         )
         .map_err(internal)?;
         for (k, e) in u.entries.iter().enumerate() {
+            let fresh = tx
+                .execute(
+                    "INSERT OR IGNORE INTO entry_digests (handle_id, digest) VALUES (?1, ?2)",
+                    params![&hid[..], &entry_digest(e)[..]],
+                )
+                .map_err(internal)?;
+            if fresh == 0 {
+                // Dropping the transaction rolls the whole upload back.
+                return Err(ErrorCode::EntryReused);
+            }
             tx.execute(
                 "INSERT INTO entries (handle_id, idx, sealed) VALUES (?1, ?2, ?3)",
                 params![&hid[..], u.first_index + k as u32, &e[..]],
@@ -231,5 +273,53 @@ impl Store {
             )
             .map_err(internal)?;
         Ok(n == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use intro_core::IntroKeys;
+
+    /// A database written before digests were kept: opening it records the
+    /// digests of the entries still held, so those cannot be uploaded again
+    /// at another index. (Digests of entries already served are lost, with
+    /// their blobs.) SPEC § 10.
+    #[test]
+    fn digests_are_backfilled_on_open() {
+        let dir = std::env::temp_dir().join(format!("intro-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let k = IntroKeys::from_seed(&[8u8; 32]).unwrap();
+        let hid = k.handle().id();
+        let e = |i| k.sealed_entry(i, 500_100);
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(SCHEMA).unwrap();
+            old.execute_batch(ext::SCHEMA).unwrap();
+            old.execute(
+                "INSERT INTO handles (handle_id, vk, next_index) VALUES (?1, ?2, 2)",
+                params![&hid[..], &k.handle().vk[..]],
+            )
+            .unwrap();
+            for i in 0..2u32 {
+                old.execute(
+                    "INSERT INTO entries (handle_id, idx, sealed) VALUES (?1, ?2, ?3)",
+                    params![&hid[..], i, &e(i)[..]],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        let up = |first: u32, entries| {
+            let u = Upload::sign(k.signing_key(), [0; 32], first, 500_000, entries);
+            store.upload(&u, 100)
+        };
+        assert_eq!(up(2, vec![e(1)]), Err(ErrorCode::EntryReused));
+        assert_eq!(up(2, vec![e(2)]), Ok(3));
+        // Opening again changes nothing.
+        drop(store);
+        assert!(Store::open(&path).is_ok());
     }
 }

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use intro_core::params::{MAX_BATCH, SEALED_LEN};
 use intro_core::pow;
+use intro_core::receipt::Receipt;
 use intro_core::wire::{ErrorCode, Fetch, Request, Response, StatusInfo, StatusRequest, Upload};
 use intro_core::{Handle, IntroKeys, SignedEntry};
 use zunker_client::{ServerEntry, ServerList, Transport, TransportError};
@@ -58,6 +59,10 @@ pub struct Fetched {
     pub entry: SignedEntry,
     /// The operator that served it.
     pub server_id: [u8; 32],
+    /// The operator's signed receipt for this fetch, checked against its
+    /// `operator_pubkey`. Evidence that this operator served this entry;
+    /// see SPEC § 10 for what the sender does with it.
+    pub receipt: Receipt,
 }
 
 /// Every operator failed; one reason per operator tried, in order.
@@ -97,6 +102,7 @@ pub struct Published {
 pub struct Client {
     transport: Box<dyn Transport>,
     operators: ServerList,
+    op_keys: OperatorKeys,
     pow_bits: u32,
 }
 
@@ -107,8 +113,26 @@ impl Client {
         Client {
             transport,
             operators,
+            op_keys: OperatorKeys::new(),
             pow_bits,
         }
+    }
+
+    /// Sets the operators' keys, from the same signed list as the operator
+    /// set ([`operator_keys`], or [`crate::list::load_operators_with_keys`]).
+    /// Fetching needs them: a sender accepts an address only with a receipt
+    /// that verifies under the serving operator's key, and skips an operator
+    /// without one. SPEC § 10.
+    pub fn with_operator_keys(mut self, keys: OperatorKeys) -> Self {
+        self.op_keys = keys;
+        self
+    }
+
+    /// The `operator_pubkey` the signed list carries for `server_id`, if it
+    /// has a real one. Checks fetch receipts and double-serve evidence
+    /// (SPEC § 10).
+    pub fn operator_key(&self, server_id: &[u8; 32]) -> Option<&[u8; 32]> {
+        self.op_keys.get(server_id)
     }
 
     /// Operators for `handle_id`, best first. SPEC § Operators.
@@ -314,11 +338,64 @@ impl Client {
         (served, hw, failed)
     }
 
+    /// One fetch at `op`: solves the proof of work, sends Fetch, and checks
+    /// the receipt that comes with the Address against the operator's key
+    /// (SPEC § 10). Returns the sealed entry and the receipt, or why this
+    /// operator should be skipped.
+    pub(crate) async fn fetch_receipted(
+        &self,
+        op: &ServerEntry,
+        handle_id: &[u8; 32],
+        hour: u32,
+    ) -> Result<(Box<[u8; SEALED_LEN]>, Receipt), String> {
+        let Some(op_pubkey) = self.op_keys.get(&op.server_id) else {
+            return Err("no operator key in the list: cannot sign receipts".into());
+        };
+        let mut start = [0u8; 8];
+        getrandom::fill(&mut start).expect("OS randomness");
+        let nonce = pow::solve(
+            &op.server_id,
+            handle_id,
+            hour,
+            self.pow_bits,
+            u64::from_le_bytes(start),
+        );
+        let req = Request::Fetch(Fetch {
+            handle_id: *handle_id,
+            hour,
+            nonce,
+        });
+        match self.call(op, &req).await {
+            Ok(Response::Address {
+                sealed,
+                receipt_sig,
+            }) => {
+                let receipt = Receipt::from_fetch(
+                    op.server_id,
+                    *handle_id,
+                    hour,
+                    nonce,
+                    &sealed[..],
+                    receipt_sig,
+                );
+                if receipt.verify(op_pubkey) {
+                    Ok((sealed, receipt))
+                } else {
+                    Err("invalid receipt".into())
+                }
+            }
+            Ok(_) => Err(ClientError::BadResponse.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Fetches one fresh address for `handle`: tries operators in rank
-    /// order, and accepts only an entry that opens under the handle's seal
+    /// order, and accepts only an entry that comes with a receipt that
+    /// verifies under the operator's key, opens under the handle's seal
     /// key and whose signature verifies under its `vk`. An operator that is
-    /// down, exhausted, rate limiting, or serving a forged or expired entry
-    /// is skipped. SPEC § Fetch, § Operators.
+    /// down, exhausted, rate limiting, without an operator key, or serving
+    /// a forged or expired entry or a bad receipt is skipped.
+    /// SPEC § Fetch, § 10, § Operators.
     pub async fn fetch_address(
         &self,
         handle: &Handle,
@@ -328,32 +405,18 @@ impl Client {
         let hour = (now_secs / 3600) as u32;
         let mut attempts = Vec::new();
         for op in self.operators_for(&hid) {
-            let mut start = [0u8; 8];
-            getrandom::fill(&mut start).expect("OS randomness");
-            let nonce = pow::solve(
-                &op.server_id,
-                &hid,
-                hour,
-                self.pow_bits,
-                u64::from_le_bytes(start),
-            );
-            let req = Request::Fetch(Fetch {
-                handle_id: hid,
-                hour,
-                nonce,
-            });
-            let why = match self.call(op, &req).await {
-                Ok(Response::Address(sealed)) => match SignedEntry::open(handle, &sealed, hour) {
+            let why = match self.fetch_receipted(op, &hid, hour).await {
+                Ok((sealed, receipt)) => match SignedEntry::open(handle, &sealed, hour) {
                     Ok(entry) => {
                         return Ok(Fetched {
                             entry,
                             server_id: op.server_id,
+                            receipt,
                         })
                     }
                     Err(e) => format!("invalid entry: {e}"),
                 },
-                Ok(_) => ClientError::BadResponse.to_string(),
-                Err(e) => e.to_string(),
+                Err(why) => why,
             };
             attempts.push((op.server_id, why));
         }

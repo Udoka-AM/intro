@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use intro_client::Client;
+use intro_client::{Client, OperatorKeys};
 use intro_server::{Config, ManualClock, Server, Store};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -16,7 +16,7 @@ use zunker_client::signed_list::{
     maintainers_to_json, signed_to_json, Draft, DraftServer, DRAFT_FORMAT,
 };
 use zunker_client::{LoopbackTransport, OnionAddr, ServerList};
-use zunker_core::signed_list::{MaintainerSet, SignedList, SigningKey};
+use zunker_core::signed_list::{derive_server_id, MaintainerSet, SignedList, SigningKey};
 
 pub const ONIONS: [&str; 3] = [
     "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:7878",
@@ -28,8 +28,22 @@ pub const NOW: u64 = 500_000 * 3600;
 pub const NOW_H: u32 = 500_000;
 pub const POW_BITS: u32 = 6;
 
+/// Operator `i`'s key, which signs its fetch receipts and is the
+/// `operator_pubkey` of its entry in the signed list.
+pub fn op_key(i: usize) -> SigningKey {
+    SigningKey::from_bytes(&[0x60 + i as u8; 32])
+}
+
+/// Operator `i`'s `server_id`, derived from its operator key as Zunker
+/// Post's list format specifies.
 pub fn server_id(i: usize) -> [u8; 32] {
-    [0x10 + i as u8; 32]
+    derive_server_id(&op_key(i).verifying_key().to_bytes(), &[0xbb; 32])
+}
+
+pub fn index_of(server_id_: &[u8; 32]) -> usize {
+    (0..ONIONS.len())
+        .find(|i| &server_id(*i) == server_id_)
+        .unwrap()
 }
 
 pub struct Running {
@@ -42,8 +56,9 @@ pub struct Running {
 pub async fn start(i: usize, capacity: u32, db: &str, clock: Arc<ManualClock>) -> Running {
     let cfg = Config::from_toml(&format!(
         "listen = \"127.0.0.1:0\"\nserver_id = \"{}\"\ndatabase = \"{db}\"\npow_bits = {POW_BITS}\n\
-         rate_capacity = {capacity}\nrate_per_hour = {capacity}\n",
-        hex::encode(server_id(i))
+         rate_capacity = {capacity}\nrate_per_hour = {capacity}\noperator_key = \"{}\"\n",
+        hex::encode(server_id(i)),
+        hex::encode(op_key(i).to_bytes()),
     ))
     .unwrap();
     let store = Store::open(std::path::Path::new(db)).unwrap();
@@ -61,8 +76,8 @@ pub fn tmp(name: &str) -> PathBuf {
     d
 }
 
-/// A signed testnet list of operators `0..n` (legacy entries), loaded the
-/// way a wallet does: verified against the maintainers and kept in a list
+/// A signed testnet list of operators `0..n` with real operator keys, loaded
+/// the way a wallet does: verified against the maintainers and kept in a list
 /// store.
 pub fn operators(n: usize, dir: &std::path::Path) -> ServerList {
     let maint = SigningKey::from_bytes(&[0x42; 32]);
@@ -75,8 +90,8 @@ pub fn operators(n: usize, dir: &std::path::Path) -> ServerList {
         servers: (0..n)
             .map(|i| DraftServer {
                 server_id: hex::encode(server_id(i)),
-                operator_pubkey: hex::encode([0u8; 32]),
-                registration_height: 0,
+                operator_pubkey: hex::encode(op_key(i).verifying_key().to_bytes()),
+                registration_height: 100,
                 onions: vec![ONIONS[i].into()],
                 nym: None,
                 size_classes: vec![2048, 32768, 262144],
@@ -97,17 +112,30 @@ pub fn operators(n: usize, dir: &std::path::Path) -> ServerList {
     .unwrap()
 }
 
-pub fn client(running: &[&Running], list: ServerList) -> Client {
+/// A loopback transport reaching `running`, keyed by the operators' onions.
+pub fn loopback(running: &[&Running]) -> LoopbackTransport {
     let map: HashMap<OnionAddr, SocketAddr> = running
         .iter()
         .map(|r| {
-            let i = (r.server.server_id()[0] - 0x10) as usize;
+            let i = index_of(&r.server.server_id());
             (ONIONS[i].parse().unwrap(), r.addr)
         })
         .collect();
-    Client::new(
-        Box::new(LoopbackTransport::new(map).unwrap()),
-        list,
-        POW_BITS,
-    )
+    LoopbackTransport::new(map).unwrap()
+}
+
+/// The operator keys the list carries, for verifying fetch receipts.
+pub fn operator_pubkeys(list: &ServerList) -> OperatorKeys {
+    list.entries()
+        .iter()
+        .map(|e| {
+            let k = op_key(index_of(&e.server_id)).verifying_key().to_bytes();
+            (e.server_id, k)
+        })
+        .collect()
+}
+
+pub fn client(running: &[&Running], list: ServerList) -> Client {
+    let keys = operator_pubkeys(&list);
+    Client::new(Box::new(loopback(running)), list, POW_BITS).with_operator_keys(keys)
 }

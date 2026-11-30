@@ -107,6 +107,9 @@ fn batch_signing() -> Value {
     })
 }
 
+/// Seed of the operator key that signs the receipt in the fetch flow.
+const OPERATOR_SEED: [u8; 32] = [0x61; 32];
+
 fn fetch_flow() -> Value {
     let k = IntroKeys::from_seed(&seed()).unwrap();
     let h = k.handle();
@@ -119,6 +122,9 @@ fn fetch_flow() -> Value {
         nonce,
     });
     let sealed = k.sealed_entry(0, 500_720);
+    let operator = ed25519_dalek::SigningKey::from_bytes(&OPERATOR_SEED);
+    let receipt =
+        intro_core::receipt::Receipt::sign(&operator, server_id, h.id(), hour, nonce, &sealed);
     let opened = SignedEntry::open(&h, &sealed, hour).unwrap();
     let status = StatusRequest::sign(k.signing_key(), server_id, hour);
     json!({
@@ -135,7 +141,19 @@ fn fetch_flow() -> Value {
             "hash": hex::encode(pow::pow_hash(&server_id, &h.id(), hour, nonce)),
         },
         "fetch_request": hex::encode(fetch.encode()),
-        "address_response": hex::encode(Response::Address(Box::new(sealed)).encode()),
+        "address_response": hex::encode(
+            Response::Address {
+                sealed: Box::new(sealed),
+                receipt_sig: receipt.sig,
+            }
+            .encode()
+        ),
+        "receipt": {
+            "note": "The Address response carries only the signature; the sender rebuilds the rest (see receipts.json).",
+            "operator_key_seed": hex::encode(OPERATOR_SEED),
+            "operator_pubkey": hex::encode(operator.verifying_key().to_bytes()),
+            "receipt_sig": hex::encode(receipt.sig),
+        },
         "sender_checks": {
             "opens_under_seal_key": true,
             "signature_valid": true,

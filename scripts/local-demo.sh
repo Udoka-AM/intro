@@ -24,16 +24,20 @@ ONION_A=pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:7878
 ONION_B=vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:7878
 ID_A=$(printf 'a1%.0s' {1..32})
 ID_B=$(printf 'b2%.0s' {1..32})
+# Operator keys: each operator signs a receipt for every fetch (SPEC § 10).
+KEY_A=$(printf '61%.0s' {1..32})
+KEY_B=$(printf '62%.0s' {1..32})
 PORT_A=17871
 PORT_B=17872
 
 for n in A B; do
-    id_var=ID_$n port_var=PORT_$n
+    id_var=ID_$n port_var=PORT_$n key_var=KEY_$n
     cat > "$WORK/server-$n.toml" <<TOML
 listen = "127.0.0.1:${!port_var}"
 server_id = "${!id_var}"
 database = "$WORK/server-$n.sqlite"
 pow_bits = 8
+operator_key = "${!key_var}"
 TOML
     "$BIN/intro-server" --config "$WORK/server-$n.toml" 2>"$WORK/server-$n.log" &
 done
@@ -45,7 +49,7 @@ NET=(--operators "$WORK/operators.json" --maintainers "$WORK/maintainers.json"
 
 echo "== operator list"
 "$CLI" dev-list --out "$WORK/operators.json" --maintainers-out "$WORK/maintainers.json" \
-    --server "$ID_A=$ONION_A" --server "$ID_B=$ONION_B"
+    --server "$ID_A=$ONION_A=$KEY_A" --server "$ID_B=$ONION_B=$KEY_B"
 
 echo "== Bob: seed, handle, publish"
 "$CLI" --data-dir "$WORK/bob" keygen --out "$WORK/bob.seed"

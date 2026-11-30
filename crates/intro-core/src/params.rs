@@ -67,4 +67,8 @@ pub mod personalization {
     pub const POW: &[u8; 16] = b"TachyonIntro_PoW";
     /// Operator selection (rendezvous over the signed Server List).
     pub const SELECT: &[u8; 16] = b"TachyonIntro_Sel";
+    /// Context prefix of a fetch receipt's signed message. SPEC § 10.
+    pub const RECEIPT_SIG: &[u8; 16] = b"TachyonIntro_Rct";
+    /// `entry_digest = BLAKE2b-256(RECEIPT_DIGEST, bytes the operator served)`.
+    pub const RECEIPT_DIGEST: &[u8; 16] = b"TachyonIntro_RcD";
 }

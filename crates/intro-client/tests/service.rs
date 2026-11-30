@@ -114,11 +114,14 @@ async fn authenticity_failure() {
     // The two best-ranked operators are malicious: they write entries for
     // Bob's handle straight into their stores, bypassing the upload check.
     let forged = seal(&h.seal_key(), &mallory.signed_entry(0, EXPIRY).to_bytes());
+    // A second, different forgery: an operator refuses to store one entry
+    // twice for a handle (SPEC § 10).
+    let forged2 = seal(&h.seal_key(), &mallory.signed_entry(1, EXPIRY).to_bytes());
     let mut tampered = bob.signed_entry(0, EXPIRY).to_bytes();
     tampered[100] ^= 1; // inside ek
     let tampered = seal(&h.seal_key(), &tampered);
     for (id, entries) in [
-        (ranked[0], vec![forged, forged]),
+        (ranked[0], vec![forged, forged2]),
         (ranked[1], vec![tampered]),
     ] {
         let u = Upload::sign(bob.signing_key(), id, 0, NOW_H, entries);
@@ -355,6 +358,7 @@ async fn recovery_reconciliation() {
             c: fc.c,
             memo: vec![],
             height: 3_000_000 + n as u32,
+            receipt: None,
         });
     }
     let unpaid = index_of(&fetched[4].entry.ek[..]);

@@ -10,7 +10,9 @@
 //! - **pending**: served, no hit yet (the sender has not paid; keep watching);
 //! - **double-served**: two or more hits on one `tag_0`; one `ek` reached
 //!   several senders, so some operator served it twice (or a sender shared
-//!   it). Every hit still opens a channel;
+//!   it). Every hit still opens a channel. When the senders' fetch receipts
+//!   came with the memos, the pair is also returned as signed evidence
+//!   (SPEC § 10, § 15);
 //! - **unreported**: hit, but no operator reports the index as served
 //!   (an operator lost its records or lies; or the address went out of band);
 //! - otherwise unused.
@@ -22,6 +24,7 @@ use zeroize::Zeroizing;
 use crate::derive::{tag0, IntroKeys};
 use crate::kem::decapsulate;
 use crate::params::CT_LEN;
+use crate::receipt::{DoubleServeEvidence, Receipt};
 
 /// One first-contact memo DB record: `tag => KEM.c ‖ memo`.
 #[derive(Clone, Debug)]
@@ -32,6 +35,10 @@ pub struct FirstContact {
     pub memo: Vec<u8>,
     /// Block height of the first-contact transaction (`blk_fc`).
     pub height: u32,
+    /// The sender's fetch receipt, taken out of the memo once the wallet
+    /// has decrypted it (the payment protocol's call; SPEC § 17 Q10).
+    /// `None` if the memo carried none.
+    pub receipt: Option<Receipt>,
 }
 
 /// Lookups in the first-contact memo DB (PIR in production).
@@ -59,6 +66,13 @@ pub struct Reconciliation {
     pub pending: Vec<u32>,
     /// Two or more hits under one `tag_0`.
     pub double_served: Vec<u32>,
+    /// For a double-served index, two receipts of one operator for one
+    /// entry, when the memos carried them. Check each with
+    /// [`DoubleServeEvidence::verify`] against the operator's key from the
+    /// signed list. A double-served index without a pair here is
+    /// unattributed: a sender left its receipt out, perhaps in collusion
+    /// with the operator (SPEC § 10).
+    pub evidence: Vec<(u32, DoubleServeEvidence)>,
     /// Hit, but not reported as served by any operator.
     pub unreported: Vec<u32>,
     /// How many indices were queried.
@@ -94,6 +108,10 @@ pub fn reconcile(
         }
         if hits.len() > 1 {
             out.double_served.push(i);
+            let receipts: Vec<Receipt> = hits.iter().filter_map(|h| h.receipt).collect();
+            if let Some(ev) = DoubleServeEvidence::from_receipts(&receipts) {
+                out.evidence.push((i, ev));
+            }
         }
         if !served.contains(&i) {
             out.unreported.push(i);
@@ -142,6 +160,7 @@ mod tests {
                     c: fc.c,
                     memo: vec![],
                     height: 100 + i,
+                    receipt: None,
                 });
             }
         }
@@ -159,5 +178,60 @@ mod tests {
         // Without the gap, index 6 would be missed.
         let r = reconcile(&bob, 4, 0, &served, &db);
         assert!(!r.channels.iter().any(|c| c.index == 6));
+    }
+    /// A double-served index yields signed evidence when the memos carry the
+    /// senders' receipts, and none when one sender left its receipt out.
+    #[test]
+    fn evidence_from_memos() {
+        use crate::receipt::Receipt;
+        use ed25519_dalek::SigningKey;
+        let bob = IntroKeys::from_seed(&[5u8; 32]).unwrap();
+        let hid = bob.handle().id();
+        let op = SigningKey::from_bytes(&[0x61; 32]);
+        let op_pub = op.verifying_key().to_bytes();
+        let sid = [0x11; 32];
+        let sealed = bob.sealed_entry(3, 500_100);
+        let mut rng = StdRng::seed_from_u64(9);
+        let mut db = Db::default();
+        let mut add = |db: &mut Db, nonce: u64, with_receipt: bool| {
+            let fc = first_contact(&bob.address(3).ek, &mut rng).unwrap();
+            db.0.entry(fc.tag0).or_default().push(FirstContact {
+                c: fc.c,
+                memo: vec![],
+                height: 10,
+                receipt: with_receipt
+                    .then(|| Receipt::sign(&op, sid, hid, 500_000, nonce, &sealed)),
+            });
+        };
+        add(&mut db, 1, true);
+        add(&mut db, 2, true);
+        let served: BTreeSet<u32> = [3].into();
+        let r = reconcile(&bob, 4, 0, &served, &db);
+        assert_eq!(r.double_served, vec![3]);
+        assert_eq!(r.evidence.len(), 1);
+        assert_eq!(r.evidence[0].0, 3);
+        assert!(r.evidence[0].1.verify(&op_pub));
+
+        // Three senders, one of which kept quiet: the other two still prove it.
+        add(&mut db, 3, false);
+        let r = reconcile(&bob, 4, 0, &served, &db);
+        assert_eq!(r.evidence.len(), 1);
+        assert!(r.evidence[0].1.verify(&op_pub));
+
+        // Only one receipt among the hits: double-served but unattributed.
+        let mut db2 = Db::default();
+        let mut rng = StdRng::seed_from_u64(10);
+        for (n, with) in [(1u64, true), (2, false)] {
+            let fc = first_contact(&bob.address(3).ek, &mut rng).unwrap();
+            db2.0.entry(fc.tag0).or_default().push(FirstContact {
+                c: fc.c,
+                memo: vec![],
+                height: 10,
+                receipt: with.then(|| Receipt::sign(&op, sid, hid, 500_000, n, &sealed)),
+            });
+        }
+        let r = reconcile(&bob, 4, 0, &served, &db2);
+        assert_eq!(r.double_served, vec![3]);
+        assert!(r.evidence.is_empty());
     }
 }

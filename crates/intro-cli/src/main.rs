@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use intro_client::list::load_operators;
+use intro_client::list::load_operators_with_keys;
 use intro_client::{Client, RecipientState};
 use intro_core::derive::tag0;
 use intro_core::params::{CT_LEN, DEFAULT_POW_BITS, DEFAULT_REPLICAS, EK_LEN, PK_LEN, SIG_LEN};
+use intro_core::receipt::{Receipt, RECEIPT_LEN};
 use intro_core::recovery::{high_water, reconcile, FirstContact, FirstContactDb};
 use intro_core::{AddressEntry, Handle, IntroKeys, SignedEntry};
 use serde::{Deserialize, Serialize};
@@ -192,7 +193,11 @@ enum Command {
         /// Output maintainers file.
         #[arg(long)]
         maintainers_out: PathBuf,
-        /// `<64 hex server_id>=<onion>:<port>`, repeat per operator.
+        /// `<64 hex server_id>=<onion>:<port>[=<64 hex operator key seed>]`,
+        /// repeat per operator. With a seed (the `operator_key` the dev
+        /// server runs with) the entry carries the operator's public key,
+        /// so fetch receipts verify; without one it is a legacy entry that
+        /// cannot sign receipts, and senders skip it. Local testing only.
         #[arg(long = "server", required = true)]
         servers: Vec<String>,
     },
@@ -209,6 +214,11 @@ struct AddressFile {
     expiry_hours: u32,
     sig: String,
     tag0: String,
+    /// The operator's signed fetch receipt (172 bytes, hex), which the
+    /// sender keeps and hands to the recipient in the first-contact memo
+    /// (SPEC § 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<String>,
 }
 
 const ADDRESS_FORMAT: &str = "tachyon-intro-address-0";
@@ -223,6 +233,9 @@ struct DbFile {
 struct DbRecord {
     c: String,
     height: u32,
+    /// The sender's receipt, as the memo would carry it (hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<String>,
 }
 
 impl FirstContactDb for DbFile {
@@ -237,6 +250,10 @@ impl FirstContactDb for DbFile {
                             c: Box::new(c),
                             memo: vec![],
                             height: r.height,
+                            receipt: r.receipt.as_deref().and_then(|h| {
+                                let b: [u8; RECEIPT_LEN] = hex::decode(h).ok()?.try_into().ok()?;
+                                Some(Receipt::from_bytes(&b))
+                            }),
                         })
                     })
                     .collect()
@@ -266,7 +283,7 @@ fn ensure_dir(d: &Path) -> Res<()> {
 
 async fn client(dir: &Path, net: &Net) -> Res<Client> {
     ensure_dir(dir)?;
-    let list = load_operators(
+    let (list, op_keys) = load_operators_with_keys(
         &read_text(&net.operators).map_err(|e| e.to_string())?,
         &read_text(&net.maintainers).map_err(|e| e.to_string())?,
         &dir.join("operator-lists.json"),
@@ -302,7 +319,7 @@ async fn client(dir: &Path, net: &Net) -> Res<Client> {
             .collect::<Res<HashMap<_, _>>>()?;
         Box::new(LoopbackTransport::new(map).map_err(|e| e.to_string())?)
     };
-    Ok(Client::new(transport, list, net.pow_bits))
+    Ok(Client::new(transport, list, net.pow_bits).with_operator_keys(op_keys))
 }
 
 fn short(id: &[u8; 32]) -> String {
@@ -428,6 +445,7 @@ async fn run(cli: Cli) -> Res<()> {
                 expiry_hours: e.entry.expiry_hours,
                 sig: hex::encode(e.sig),
                 tag0: hex::encode(tag0(&e.entry.ek)),
+                receipt: Some(hex::encode(f.receipt.to_bytes())),
             };
             write_atomic(
                 &out,
@@ -436,7 +454,7 @@ async fn run(cli: Cli) -> Res<()> {
             )
             .map_err(|e| e.to_string())?;
             println!(
-                "verified fresh address from operator {} (tag_0 {}) -> {}",
+                "verified fresh address and receipt from operator {} (tag_0 {}) -> {}",
                 short(&f.server_id),
                 &file.tag0[..16],
                 out.display()
@@ -458,6 +476,7 @@ async fn run(cli: Cli) -> Res<()> {
             height,
         } => {
             let e = read_address(&address)?;
+            let receipt = read_receipt(&address)?;
             let fc = intro_core::kem::first_contact(&e.entry.ek, &mut rand::rng())
                 .ok_or("invalid ek")?;
             let mut file: DbFile = match std::fs::read_to_string(&db) {
@@ -470,6 +489,7 @@ async fn run(cli: Cli) -> Res<()> {
                 .push(DbRecord {
                     c: hex::encode(&fc.c[..]),
                     height,
+                    receipt: receipt.map(|r| hex::encode(r.to_bytes())),
                 });
             write_atomic(
                 &db,
@@ -519,6 +539,27 @@ async fn run(cli: Cli) -> Res<()> {
                 r.unreported
             );
             println!("operators report {} served indices", served.len());
+            for (index, ev) in &r.evidence {
+                let ok = c
+                    .operator_key(&ev.first.server_id)
+                    .is_some_and(|key| ev.verify(key));
+                println!(
+                    "double-serving evidence for index {index}: operator {} {}",
+                    short(&ev.first.server_id),
+                    if ok {
+                        "VERIFIED (two receipts for one entry, checked against the signed list)"
+                    } else {
+                        "NOT verified (key missing from the list, or a receipt is invalid)"
+                    }
+                );
+            }
+            for i in &r.double_served {
+                if !r.evidence.iter().any(|(j, _)| j == i) {
+                    println!(
+                        "index {i} is double-served but unattributed: fewer than two receipts"
+                    );
+                }
+            }
         }
         Command::DevList {
             out,
@@ -537,12 +578,22 @@ async fn run(cli: Cli) -> Res<()> {
                 servers: servers
                     .iter()
                     .map(|s| {
-                        let (id, onion) = s.split_once('=').ok_or("expected SERVER_ID=ONION")?;
+                        let mut parts = s.splitn(3, '=');
+                        let (id, onion) = (parts.next().unwrap_or(""), parts.next());
+                        let onion = onion.ok_or("expected SERVER_ID=ONION[=OPERATOR_KEY_SEED]")?;
                         hex_arr::<32>(id, "server_id")?;
+                        let operator_pubkey = match parts.next() {
+                            Some(seed) => {
+                                SigningKey::from_bytes(&hex_arr::<32>(seed, "operator key seed")?)
+                                    .verifying_key()
+                                    .to_bytes()
+                            }
+                            None => [0u8; 32],
+                        };
                         Ok(DraftServer {
                             server_id: id.into(),
-                            operator_pubkey: hex::encode([0u8; 32]),
-                            registration_height: 0,
+                            registration_height: if operator_pubkey == [0u8; 32] { 0 } else { 100 },
+                            operator_pubkey: hex::encode(operator_pubkey),
                             onions: vec![onion.into()],
                             nym: None,
                             size_classes: vec![2048, 32768, 262144],
@@ -571,6 +622,15 @@ async fn run(cli: Cli) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// The receipt in an address file, if it has one.
+fn read_receipt(path: &Path) -> Res<Option<Receipt>> {
+    let f: AddressFile = serde_json::from_str(&read_text(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    f.receipt
+        .map(|h| hex_arr::<RECEIPT_LEN>(&h, "receipt").map(|b| Receipt::from_bytes(&b)))
+        .transpose()
 }
 
 fn read_address(path: &Path) -> Res<SignedEntry> {

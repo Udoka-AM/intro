@@ -113,7 +113,7 @@ fn keyed_list(n: usize, dir: &std::path::Path) -> (ServerList, OperatorKeys) {
     (servers, operator_keys(&list))
 }
 
-fn client(running: &[&Running], list: ServerList) -> Client {
+fn client(running: &[&Running], list: ServerList, keys: OperatorKeys) -> Client {
     let map: HashMap<OnionAddr, SocketAddr> = running
         .iter()
         .map(|r| {
@@ -126,6 +126,7 @@ fn client(running: &[&Running], list: ServerList) -> Client {
         list,
         POW_BITS,
     )
+    .with_operator_keys(keys)
 }
 
 struct Net {
@@ -153,7 +154,11 @@ impl Net {
         }
     }
     fn client(&self) -> Client {
-        client(&self.ops.iter().collect::<Vec<_>>(), self.list.clone())
+        client(
+            &self.ops.iter().collect::<Vec<_>>(),
+            self.list.clone(),
+            self.keys.clone(),
+        )
     }
     fn entry(&self, server_id: &[u8; 32]) -> ServerEntry {
         self.list
@@ -182,6 +187,7 @@ impl Db {
             c: fc.c,
             memo: vec![],
             height,
+            receipt: None,
         });
     }
 }

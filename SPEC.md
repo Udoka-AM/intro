@@ -32,6 +32,9 @@ specifies such a service:
 - **Privacy.** Entries are sealed, so operators cannot read the addresses
   they serve. All access goes over Tor. Requests from different senders
   are unlinkable.
+- **Accountability.** Every fetch comes with an operator-signed receipt
+  (§ 10), so an operator that serves one address twice leaves evidence that
+  anyone can check against the signed list.
 - **Availability.** Several independent operators are taken from a signed
   list, using Zunker Post's signed Server List and rendezvous selection.
   Rate limits and proof of work protect each handle.
@@ -82,10 +85,22 @@ mitigations:
 
 - an oblivious or PIR-style fetch with single-use entries the operator
   cannot copy in readable form;
-- operator-signed fetch receipts, so double-serving is provable and
-  punishable;
+- operator-signed fetch receipts (§ 10), so double-serving to honest
+  senders is provable and punishable. They make the evidence
+  non-repudiable but do not prevent the linkage;
 - spreading each recipient over several operators, which limits how much
   of a recipient any one operator can affect.
+
+**(d) A receipt is evidence about the sender.** A fetch receipt (§ 10) is
+signed by the operator, and shows that a sender fetched an address of this
+handle at this hour. Whoever holds it can prove that to a third party.
+Epoch subkeys (§ 21) do not help, because the receipt is under the
+operator's key, not the handle's. A sender therefore SHOULD delete its
+receipt once it has been delivered to the recipient in the first-contact
+memo, or once the payment confirms, whichever comes first. A sender that
+never pays has no reason to keep it. The recipient learns nothing from a
+receipt that the entry did not already tell it, and holds receipts only for
+double-served indices.
 
 **Scope of (a): first contact only.** The public-handle leak affects
 **first-contact payments only**. An operator that opens an entry learns
@@ -103,7 +118,7 @@ None is needed for v0, and they can be combined.
 | Mode | (a) public handle readable | (b) transferable proof | (c) double-serving |
 |---|---|---|---|
 | **Split mode** (§ 20) | **Fixed against any single operator**: each operator holds one XOR share. Not against two colluding operators of a pair. | Not addressed. | **Prevented** for one misbehaving operator: operator 2 serves each index once. Operator 1 issuing a second ticket yields **signed evidence** held by operator 2. Two colluding operators can still double-serve. |
-| **Epoch subkeys** (§ 21) | Not addressed. | **Fixed for ended epochs** once the recipient releases the epoch secret: anyone can then forge such entries. **Not** for the live epoch, **not** against a holder who timestamped the entry during the epoch, and **not** for operator-signed fetch receipts (issue #2), which use the operator's key. | Not addressed. |
+| **Epoch subkeys** (§ 21) | Not addressed. | **Fixed for ended epochs** once the recipient releases the epoch secret: anyone can then forge such entries. **Not** for the live epoch, **not** against a holder who timestamped the entry during the epoch, and **not** for operator-signed fetch receipts (§ 10), which use the operator's key (§ 2 (d)). | Not addressed. |
 | **Handle rotation** (§ 22) | **Limits** it: an operator that learned one handle cannot read the next one's entries. If the new handle is also posted publicly, it is readable again. | Limits it to the handle in use when the entry was fetched. | Not addressed. |
 
 Split mode has a cost: if either operator of a pair is down, that pair
@@ -318,16 +333,20 @@ operators that do not know the handle.
 
 ```text
 Fetch    = 0x02 ‖ VERSION ‖ handle_id ‖ I2LEOSP_32(hour) ‖ I2LEOSP_64(nonce)
-Address  = 0x11 ‖ sealed
+Address  = 0x11 ‖ sealed ‖ receipt_sig
 ```
 
 Alice ranks the operators for `handle_id` (§ 12) and tries them in order.
-For each, she solves the proof of work (§ 11) from a random starting nonce,
-sends Fetch on a fresh Tor stream, and on Address runs the checks of § 7.
-She moves on to the next operator if:
+She skips an operator whose entry in the signed list has no operator key
+(a legacy entry, all-zero `operator_pubkey`), because it cannot sign a
+receipt. For each of the others, she solves the proof of work (§ 11) from a
+random starting nonce, sends Fetch on a fresh Tor stream, and on Address
+checks the receipt (below), then runs the checks of § 7. She moves on to
+the next operator if:
 
 - the operator is unreachable;
-- it refuses (Exhausted, RateLimited, UnknownHandle, BadPow); or
+- it refuses (Exhausted, RateLimited, UnknownHandle, BadPow);
+- its receipt does not verify; or
 - it serves an entry that fails any check.
 
 The first entry that passes every check is her address. She then makes
@@ -345,7 +364,80 @@ blob is gone. Tested with 30 concurrent senders against 10 entries: exactly
 same database.
 
 An honest operator cannot double-serve. A malicious one can, by keeping a
-copy. § 12 covers detection.
+copy. § 12 covers detection, and the receipts below make it provable.
+
+### Fetch receipts
+
+Each Address carries a receipt signature. The operator signs under the
+Ed25519 `operator_pubkey` that its entry in the signed Server List already
+carries (committed to by `server_id`), so the list format does not change:
+
+```text
+entry_digest = BLAKE2b-256("TachyonIntro_RcD", the bytes this operator served)
+msg          = "TachyonIntro_Rct" ‖ VERSION ‖ NETWORK ‖ server_id ‖ handle_id
+               ‖ I2LEOSP_32(hour) ‖ I2LEOSP_64(nonce) ‖ entry_digest
+receipt_sig  = Ed25519.Sign(operator_sk, msg)
+```
+
+`hour` and `nonce` are those of the Fetch. In v0 the bytes served are the
+sealed entry. The sender already knows every field except the signature, so
+only the 64-byte signature travels (Address grows by 64 bytes). The receipt
+the sender keeps is 172 bytes: `server_id ‖ handle_id ‖ hour ‖ nonce ‖
+entry_digest ‖ receipt_sig`. A receipt is unique per fetch: PoW nonces are
+single-use (§ 11), so an operator cannot hand two senders the same receipt,
+and one sender fetching twice does not look like double-serving. It names
+no index, so a sender does not learn how many addresses the handle has
+handed out.
+
+**Operator.** An operator MUST sign a receipt for every Address. One
+without an operator key cannot, so it MUST refuse Fetch (Internal) before
+consuming the proof of work or an entry. The operator also keeps the digest
+of every entry it stores, after the entry has been served and its blob
+erased. It MUST refuse an upload that repeats a digest it holds for the
+handle, or repeats one within the upload, with **EntryReused** (11), and the
+whole upload is refused. Otherwise a recipient could frame an operator by
+uploading one entry at two indices. With the rule, two valid receipts from
+one `server_id` over one `entry_digest` with different `(hour, nonce)` can
+only mean that the operator broke the single-serving MUST. The digest
+table is bounded by the per-handle entry cap. A database written before
+digests were kept gets the digests of its unserved entries on opening;
+served entries lost theirs with their blobs.
+
+**Sender.** Alice verifies the receipt against the `operator_pubkey` in the
+signed list before using the entry. An Address without a valid receipt
+counts as operator misbehaviour (§ 12): she fails over, and reports the
+operator to the maintainers. She keeps the receipt until it has been
+delivered to the recipient, and SHOULD hand it over inside the first-contact
+memo; she SHOULD then delete it (§ 2 (d)).
+
+**Recipient.** For a double-served index (§ 15) the recipient takes the
+receipts out of the memos it has decrypted. Two receipts that name the same
+`server_id`, `handle_id` and `entry_digest` and differ in `(hour, nonce)`
+form `DoubleServeEvidence`. It verifies against the operator's
+`operator_pubkey` from the signed list and nothing else: no database, no
+wallet state and no word from the recipient. Presenting it reveals the
+`handle_id` to whoever checks it, so the recipient chooses whether to
+report.
+
+**Split mode (§ 20).** `entry_digest` is defined over the bytes *this
+operator served*, so the same receipt format applies to each operator's
+share unchanged. v0's Fetch is the only request that returns a receipt in
+this version; adding one to `Share1` and `Share2` is a follow-up.
+
+**What receipts do not solve.**
+
+- An operator colluding with a sender. The colluding sender can leave its
+  receipt out of the memo, so the index still shows as double-served but is
+  unattributed. Receipts catch double-serving to honest senders.
+- Delivery depends on the memo, which is the payment protocol's call
+  (§ 17 Q15). If the memo cannot carry 172 bytes, receipts fall back to the
+  sender's out-of-band report.
+- Status responses are not signed, so a receipt for an index the operator
+  does not list as served is suggestive but not third-party proof. Signing
+  StatusOK is a follow-up.
+- A receipt does not prevent the on-chain linkage of § 12; it makes the
+  operator accountable for it.
+- The sender's receipt is evidence about the sender (§ 2 (d)).
 
 ## 11. Denial of service
 
@@ -420,12 +512,15 @@ the `R` can serve him.
 | Withholding: refuses, claims Exhausted or UnknownHandle, or drops requests | Same as down, for some or all senders. | Senders fail over. Bob compares Status (`remaining > 0`) with his own test fetches through Tor (which cost one entry each). Persistent withholding is reported to maintainers. |
 | Forging or altering entries | None: senders reject them (§ 7). | Rejected and reported, as in the `authenticity_failure` test. |
 | Serving an expired entry | None: senders reject it. | |
-| **Double-serving**: keeping a copy and serving it again | Two senders hold the same `ek`. Both first-contact transactions carry the **same `tag_0`**, so anyone can link those two transactions on chain as going to the same recipient. The two senders can also recognize each other's first contact. | Recovery or sync finds **two or more first-contact records under one `tag_0`** (`double_served`). The index identifies the operator, because ranges are disjoint. An index that has a hit but that no operator reports as served (`unreported`) also points at a lying or broken operator. Bob drops the operator and reports to maintainers, with the index range assignment and the two on-chain transactions as evidence. |
+| **Double-serving**: keeping a copy and serving it again | Two senders hold the same `ek`. Both first-contact transactions carry the **same `tag_0`**, so anyone can link those two transactions on chain as going to the same recipient. The two senders can also recognize each other's first contact. | Recovery or sync finds **two or more first-contact records under one `tag_0`** (`double_served`). The index identifies the operator, because ranges are disjoint. An index that has a hit but that no operator reports as served (`unreported`) also points at a lying or broken operator. Bob drops the operator and reports to maintainers. With the senders' fetch receipts (§ 10) the report is **signed evidence** that anyone can check against the signed list; without them, it rests on the index range assignment and the two on-chain transactions. |
+| Serving without a valid receipt | None: senders reject the Address. | The sender fails over and reports the operator. |
 | Linking requests | Limited to timing and per-handle volume (§ 13). | |
 
 Double-serving is detected only after both senders have paid. The on-chain
-linkage it causes cannot be undone. Operator-signed fetch receipts, which
-would make the evidence non-repudiable, are an open question (§ 17 Q10).
+linkage it causes cannot be undone. Operator-signed fetch receipts (§ 10)
+make the evidence non-repudiable, but only when the senders deliver them
+(§ 10, "What receipts do not solve"). Who admits operators, and what
+happens to one that is proven to double-serve, remain open (§ 17 Q10).
 
 ## 13. Privacy and linkability
 
@@ -469,6 +564,14 @@ an address authentic, and it is also transferable evidence:
 Avoiding transferable evidence needs deniable or designated-verifier
 authentication, or a zero-knowledge proof that reveals nothing reusable.
 That is future work (§ 16).
+
+**Linkability through the receipt.** A fetch receipt (§ 10) is signed by
+the operator and shows that a sender fetched an address of this handle at
+this hour. It names no index and no `ek`, and it never appears on chain.
+The sender holds it until it has been delivered in the first-contact memo,
+and SHOULD then delete it (§ 2 (d)). The recipient holds receipts only for
+double-served indices, and gains from them nothing beyond what the entry
+already says.
 
 **If the handle is public**, an operator can open every entry it serves,
 learn `ek`, and look up `tag_0` in the first-contact DB. It then learns,
@@ -527,7 +630,7 @@ A wallet restored from the mnemonic alone does the following:
 |---|---|---|---|
 | 1 | yes | **channel** | `K = Decaps(dk_i, c)`; record `(idx_ek, blk_fc)`; continue stateful sync with `tag_j = H(K, j)` |
 | 0 | yes | **pending** | The sender has not paid yet. Keep querying until the entry expires (plus a grace period). |
-| ≥ 2 | any | **double-served** | Open every channel; flag the operator holding `i` (§ 12). |
+| ≥ 2 | any | **double-served** | Open every channel; flag the operator holding `i` (§ 12). If two of the memos carry receipts for one operator and entry, keep them as `DoubleServeEvidence` (§ 10). |
 | ≥ 1 | no | **unreported** | Open the channel. The operator lost its records or lies, or the address went out of band. |
 | 0 | no | unused | Nothing. |
 
@@ -542,7 +645,11 @@ batch sizes, rate limits and expiry keep it bounded. Batched PIR over many
 
 Tested end to end (`recovery_reconciliation`): five fetches, four first
 contacts, and one entry handed to a second sender. The restored wallet
-recovers every `K`, the pending index and the double-served index.
+recovers every `K`, the pending index and the double-served index. With
+receipts (`double_serving_is_provable`), the double-served index also comes
+with evidence that verifies under the operator's listed key, and
+`colluding_sender_leaves_it_unattributed` covers a second sender that leaves
+its receipt out.
 
 ## 16. Future work: zero-knowledge authenticity
 
@@ -598,9 +705,10 @@ This is not specified in v0.
    batched PIR for many `tag_0` lookups planned? How should first-contact DB
    chunking relate to address expiry? A wallet can stop querying
    `tag_0(ek_i)` after the entry's expiry plus a grace period.
-10. **Operator accountability.** Signed fetch receipts as non-repudiable
-    double-serving evidence? Who admits operators? Should they share the
-    Zunker Post maintainer set and Server List, or have their own?
+10. **Operator accountability.** Fetch receipts (§ 10) make double-serving
+    non-repudiable. Who admits operators, and what is done to one that is
+    proven to double-serve? Should operators share the Zunker Post
+    maintainer set and Server List, or have their own?
 11. **Expiry semantics.** Should a recipient refuse, or ignore, a first
     contact to an expired `ek`? What maximum validity is sensible?
 12. **Wallet-state ciphertext.** Can it carry the intro high-water mark and
@@ -613,6 +721,9 @@ This is not specified in v0.
 14. **Ledger indistinguishability.** The service adds nothing on chain.
     Please confirm that nothing in the first-contact transaction format
     should carry service metadata, such as an operator hint.
+15. **Receipts in the memo.** Can the first-contact memo carry a 172-byte
+    fetch receipt (§ 10)? If it cannot, how else does a sender hand it to
+    the recipient without linking itself?
 
 ## 18. Wire format
 
@@ -627,7 +738,7 @@ Fetch     = 0x02 ‖ version ‖ handle_id[32] ‖ hour u32 ‖ nonce u64
 Status    = 0x03 ‖ version ‖ vk[32] ‖ server_id[32] ‖ issued_hours u32 ‖ sig[64]
 
 Uploaded  = 0x10 ‖ remaining u32
-Address   = 0x11 ‖ sealed[1312]
+Address   = 0x11 ‖ sealed[1312] ‖ receipt_sig[64]
 StatusOK  = 0x12 ‖ next_index u32 ‖ remaining u32 ‖ n u32 ‖ served[n] u32
 Error     = 0x1f ‖ code u8
 ```
@@ -643,7 +754,8 @@ Error     = 0x1f ‖ code u8
 | 7 | StaleTime |
 | 8 | IndexOverlap: the upload is not append-only |
 | 9 | TooMany: the per-handle cap |
-| 10 | Internal |
+| 10 | Internal: also an operator without an operator key refusing Fetch |
+| 11 | EntryReused: the upload repeats an entry held or served for the handle |
 
 Frames that are truncated, carry trailing bytes, or have an unknown
 version are refused.
@@ -662,7 +774,12 @@ version are refused.
   request, the Address response, the sender's checks, error responses, and
   Status request and response.
 
-`cargo test -p intro-core --test vectors` recomputes every vector and
+- `receipts.json`: the entry digest, the signed receipt message, the
+  signature, the 172-byte receipt, the Address response that carries it, a
+  second receipt for the same entry, and the EntryReused error. `fetch_flow.json`
+  also carries the receipt signature of its Address response.
+
+`cargo test -p intro-core --test vectors --test vectors_receipts` recomputes every vector and
 fails on any difference. `INTRO_BLESS=1` rewrites them. All the
 BLAKE2b-derived values (`d`, `z`, `pk`, `tag_0`, seal secret, `handle_id`,
 seal key, PoW hash, nonces) were also checked independently with Python's
@@ -880,10 +997,10 @@ the union of v0 and split-mode served indices
 highest served index to the high-water mark. Unserved split indices need
 no lookup: no sender holds them.
 
-**Fetch receipts** (issue #2, separate work) compose per share: each
-operator signs a receipt over the digest of the bytes *it* served (`share_1`
-or `share_2`), so the receipt format applies unchanged to `Share1` and
-`Share2`. Tickets and receipts are separate statements: a ticket proves
+**Fetch receipts** (§ 10) compose per share: each operator signs a receipt
+over the digest of the bytes *it* served (`share_1` or `share_2`), so the
+receipt format applies unchanged to `Share1` and `Share2`. This version
+adds the receipt to v0's Address only. Tickets and receipts are separate statements: a ticket proves
 issuance of a slot, a receipt proves service to one fetch.
 
 ### Wire
@@ -1025,7 +1142,7 @@ second, different certificate for a stored epoch (IndexOverlap).
 - **Not against timestamping.** A holder that commits to the entry
   during the epoch (for example by posting its hash publicly) can later
   show it existed before release. This is the standard OTR limitation.
-- **Not operator-signed fetch receipts** (issue #2). They are signed by the
+- **Not operator-signed fetch receipts** (§ 10). They are signed by the
   operator's key, not by an epoch key, so they remain evidence that a sender
   fetched an address of the handle at a given hour.
 - **Certificates stay public.** `cert_e` only says "this epoch key was the

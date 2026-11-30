@@ -8,6 +8,8 @@ use zunker_client::signed_list::{maintainers_from_json, signed_from_json, ListSt
 use zunker_client::{ServerEntry, ServerList};
 use zunker_core::signed_list::Network;
 
+use crate::client::{operator_keys, OperatorKeys};
+
 /// Loads the operator set: offers `list_json` to the list store at
 /// `store_path` (adopted if newer and valid; otherwise the last good list is
 /// kept) and returns the current list. Testnet only. SPEC § Operators.
@@ -17,6 +19,17 @@ pub fn load_operators(
     store_path: &Path,
     now_hours: u32,
 ) -> Result<ServerList, String> {
+    load_operators_with_keys(list_json, maintainers_json, store_path, now_hours).map(|(l, _)| l)
+}
+
+/// [`load_operators`], and the operators' `operator_pubkey`s from the same
+/// list, for [`crate::Client::with_operator_keys`]. SPEC § 10.
+pub fn load_operators_with_keys(
+    list_json: &str,
+    maintainers_json: &str,
+    store_path: &Path,
+    now_hours: u32,
+) -> Result<(ServerList, OperatorKeys), String> {
     let set = maintainers_from_json(maintainers_json, None).map_err(|e| e.to_string())?;
     let candidate = signed_from_json(list_json).map_err(|e| e.to_string())?;
     let mut store = ListStore::open(store_path).map_err(|e| e.to_string())?;
@@ -35,9 +48,10 @@ pub fn load_operators(
     if store.is_expired(now_hours) {
         tracing::warn!("the operator list in use has expired; get a newer signed list");
     }
+    let keys = store.current().map(operator_keys).unwrap_or_default();
     store
         .directory(now_hours)
-        .map(|d| d.current().clone())
+        .map(|d| (d.current().clone(), keys))
         .ok_or_else(|| "no usable operator list".to_owned())
 }
 
