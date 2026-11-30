@@ -12,6 +12,7 @@ address `(pk, ek)` from a batch the recipient uploaded in advance.
 
 > **Known limitations (SPEC § 2):** a publicly posted handle lets operators read its entries and recognise first-contact payments to it on chain; entry signatures are transferable proof that an address belongs to a handle; and an operator that double-serves an entry links two transactions on chain.
 > Candidate mitigations are designated-verifier or ZK authenticity, and oblivious (PIR-style) fetch.
+> Optional modes address parts of this (SPEC § 2, § 20–22): **split mode** (no single operator can read a public handle's entries or double-serve them), **epoch subkeys** (entries from ended epochs stop being proof), and **handle rotation** (restore scans handle indices). The leak concerns first-contact payments only: later payments use `tag_i = H(K, i)`, which an operator cannot compute.
 
 > **Status: testnet prototype.** Nothing here has been reviewed. Every
 > cryptographic choice is marked for human review, and some values are
@@ -153,8 +154,15 @@ cargo test --workspace
   - `operator_failover`
   - `refill_tops_up`
   - `recovery_reconciliation`
-- **Vectors:** `cargo test -p intro-core --test vectors` checks
-  `vectors/*.json`.
+- **Optional modes, end to end** (`crates/intro-client/tests/public_handles.rs`):
+  - `split_honest_flow`
+  - `split_double_serve_detected`
+  - `split_griefing_sender`
+  - `split_one_operator_down`
+  - `epoch_subkeys_end_to_end`
+  - `restore_across_two_rotations`
+- **Vectors:** `cargo test -p intro-core --test vectors` and
+  `--test vectors_public_handles` check `vectors/*.json`.
 - **Independent known-answer tests:** `cargo test -p intro-core --test kats`
   runs the exact crates the service uses against official vectors:
   - ML-KEM-768 against NIST ACVP (FIPS 203): key generation from `(d, z)`,
@@ -164,6 +172,36 @@ cargo test --workspace
   - ChaCha20-Poly1305 against RFC 8439 § 2.8.2 and A.5.
 
   The vectors and their sources are in `crates/intro-core/tests/kat/`.
+
+## Optional modes for public handles
+
+Opt-in, and they combine. See SPEC § 20–22.
+
+- **Split mode** (§ 20): each sealed entry is XOR-split over a pair of
+  operators. Operator 1 serves its share with a ticket it signs. Operator 2
+  serves the other share once per ticketed index. A second ticket for one
+  index is signed evidence of double-serving. Trade-off: either operator
+  down means no entry from that pair. 2-of-3 Shamir is analysed as an
+  alternative.
+- **Epoch subkeys** (§ 21): entries are signed by a weekly subkey that the
+  handle key certifies. After the epoch, the recipient releases the
+  subkey's secret, and operators publish it through a public `EpochQuery`.
+  Old entries then stop being transferable proof.
+- **Handle rotation** (§ 22): handles are derived from the seed by handle
+  index. Rotating moves to the next one, and restore scans handle indices
+  with a gap limit.
+
+End-to-end tests are in `crates/intro-client/tests/public_handles.rs`.
+Vectors are in `vectors/public_handles.json`.
+
+## Credits
+
+- **Phantom (Udoka-AM)** proposed split mode and epoch subkeys on the
+  [forum thread](https://forum.zcashcommunity.com/t/59759), and is
+  specifying operator-signed fetch receipts in issue #2.
+- **ZEC.Guide** asked whether rotating a published handle would be enough
+  without breaking restore from seed, which led to handle rotation (§ 22)
+  and the first-contact-only answer in § 2.
 
 ## License
 

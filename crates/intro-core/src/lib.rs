@@ -15,14 +15,18 @@
 
 pub mod derive;
 pub mod entry;
+pub mod epoch;
 pub mod handle;
 pub mod hash;
 pub mod kem;
 pub mod params;
 pub mod pow;
 pub mod recovery;
+pub mod rotation;
 pub mod select;
+pub mod split;
 pub mod wire;
+pub mod wire_ext;
 
 pub use derive::{Address, IntroKeys, SeedError};
 pub use entry::{AddressEntry, EntryError, SignedEntry};

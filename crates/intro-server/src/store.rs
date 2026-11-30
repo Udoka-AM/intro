@@ -13,6 +13,9 @@ use intro_core::params::SEALED_LEN;
 use intro_core::wire::{ErrorCode, StatusInfo, Upload};
 use rusqlite::{params, Connection, OptionalExtension};
 
+mod ext;
+pub use ext::Redeem;
+
 /// The server's database.
 pub struct Store {
     db: Mutex<Connection>,
@@ -56,6 +59,7 @@ impl Store {
         };
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(ext::SCHEMA)?;
         Ok(Store { db: Mutex::new(db) })
     }
 

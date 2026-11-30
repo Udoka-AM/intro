@@ -9,6 +9,7 @@ use intro_core::pow;
 use intro_core::wire::{
     ErrorCode, Fetch, Request, Response, StatusRequest, Upload, MAX_REQUEST_LEN,
 };
+use intro_core::wire_ext::{is_ext_request, MAX_EXT_REQUEST_LEN};
 use tokio::net::{TcpListener, TcpStream};
 use zunker_server::Clock;
 use zunker_wire::{read_frame, write_frame};
@@ -16,6 +17,8 @@ use zunker_wire::{read_frame, write_frame};
 use crate::config::Config;
 use crate::limiter::Limiter;
 use crate::store::Store;
+
+mod ext;
 
 /// How long a connection may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -142,7 +145,7 @@ impl Server {
     async fn connection(&self, mut stream: TcpStream) -> std::io::Result<()> {
         let frame = match tokio::time::timeout(
             READ_TIMEOUT,
-            read_frame(&mut stream, MAX_REQUEST_LEN),
+            read_frame(&mut stream, MAX_REQUEST_LEN.max(MAX_EXT_REQUEST_LEN)),
         )
         .await
         {
@@ -150,8 +153,12 @@ impl Server {
             Ok(Ok(None)) | Err(_) => return Ok(()),
             Ok(Err(e)) => return Err(e),
         };
-        let resp = self.handle(&frame);
-        write_frame(&mut stream, &resp.encode()).await
+        let resp = if is_ext_request(&frame) {
+            self.handle_ext(&frame).encode()
+        } else {
+            self.handle(&frame).encode()
+        };
+        write_frame(&mut stream, &resp).await
     }
 }
 

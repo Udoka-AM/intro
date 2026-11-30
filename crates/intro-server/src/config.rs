@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 
 /// Server settings.
@@ -27,6 +28,12 @@ pub struct Config {
     /// Most entries (served or not) one handle may have here.
     #[serde(default = "default_max_entries")]
     pub max_entries_per_handle: u32,
+    /// This operator's Ed25519 operator key, as a 64-hex seed. Its public
+    /// key is the operator's `operator_pubkey` in the signed Server List.
+    /// Needed only to act as operator 1 in split mode, where it signs
+    /// tickets (SPEC § 20). Optional.
+    #[serde(default)]
+    pub operator_key: Option<String>,
 }
 
 pub use intro_core::params::DEFAULT_POW_BITS;
@@ -68,7 +75,22 @@ impl Config {
         if c.rate_capacity == 0 {
             return Err(ConfigError("rate_capacity must be at least 1".into()));
         }
+        c.operator_signing_key()?;
         Ok(c)
+    }
+
+    /// The operator key, if configured. SPEC § 20.
+    pub fn operator_signing_key(&self) -> Result<Option<SigningKey>, ConfigError> {
+        self.operator_key
+            .as_deref()
+            .map(|k| {
+                hex::decode(k.trim())
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .map(|b| SigningKey::from_bytes(&b))
+                    .ok_or_else(|| ConfigError("operator_key must be 64 hex characters".into()))
+            })
+            .transpose()
     }
 
     /// `server_id` as bytes. Spec: none (configuration).

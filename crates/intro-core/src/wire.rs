@@ -119,6 +119,9 @@ pub enum ErrorCode {
     TooMany = 9,
     /// The server failed internally.
     Internal = 10,
+    /// Split mode: the upload repeats a slot already held here, which
+    /// would reuse a mask (SPEC § 20).
+    SlotReused = 12,
 }
 
 impl ErrorCode {
@@ -136,6 +139,7 @@ impl ErrorCode {
             8 => IndexOverlap,
             9 => TooMany,
             10 => Internal,
+            12 => SlotReused,
             _ => return None,
         })
     }

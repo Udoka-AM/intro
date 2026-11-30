@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use intro_core::params::MAX_BATCH;
+use intro_core::params::{MAX_BATCH, SEALED_LEN};
 use intro_core::pow;
 use intro_core::wire::{ErrorCode, Fetch, Request, Response, StatusInfo, StatusRequest, Upload};
 use intro_core::{Handle, IntroKeys, SignedEntry};
@@ -11,6 +11,16 @@ use zunker_client::{ServerEntry, ServerList, Transport, TransportError};
 
 use crate::list::ranked;
 use crate::state::{Range, RecipientState};
+
+mod epoch;
+mod rotation;
+mod split;
+
+pub use rotation::{SplitServed, UsedHandle};
+pub use split::{operator_keys, OperatorKeys, SplitFetchError, SplitFetched, SplitPublished};
+
+/// Seals the entry for an index (v0 or epoch-signed).
+type Sealer<'a> = dyn Fn(u32) -> [u8; SEALED_LEN] + Sync + 'a;
 
 /// Why a request to one operator failed.
 #[derive(Debug)]
@@ -120,23 +130,22 @@ impl Client {
         }
     }
 
-    /// Uploads indices `first..first+count` to `op`, in chunks.
+    /// Uploads indices `first..first+count` to `op`, in chunks, sealing
+    /// index `j` as `seal(j)`.
     async fn upload_range(
         &self,
         keys: &IntroKeys,
         op: &ServerEntry,
         first: u32,
         count: u32,
-        expiry_hours: u32,
+        seal: &Sealer<'_>,
         now_hours: u32,
     ) -> Result<u32, ClientError> {
         let mut remaining = 0;
         let mut i = first;
         while i < first + count {
             let n = (first + count - i).min(MAX_BATCH as u32);
-            let entries = (i..i + n)
-                .map(|j| keys.sealed_entry(j, expiry_hours))
-                .collect();
+            let entries = (i..i + n).map(seal).collect();
             let up = Upload::sign(keys.signing_key(), op.server_id, i, now_hours, entries);
             match self.call(op, &Request::Upload(up)).await? {
                 Response::Uploaded { remaining: r } => remaining = r,
@@ -160,6 +169,21 @@ impl Client {
         expiry_hours: u32,
         now_hours: u32,
     ) -> Result<Vec<Published>, ClientError> {
+        let seal = |j| keys.sealed_entry(j, expiry_hours);
+        self.publish_sealed(keys, state, count, replicas, &seal, now_hours)
+            .await
+    }
+
+    /// [`Client::publish`], sealing index `j` as `seal(j)`.
+    async fn publish_sealed(
+        &self,
+        keys: &IntroKeys,
+        state: &mut RecipientState,
+        count: u32,
+        replicas: usize,
+        seal: &Sealer<'_>,
+        now_hours: u32,
+    ) -> Result<Vec<Published>, ClientError> {
         let hid = keys.handle().id();
         let mut out = Vec::new();
         for op in self.operators_for(&hid) {
@@ -168,7 +192,7 @@ impl Client {
             }
             let first = state.next_index;
             match self
-                .upload_range(keys, op, first, count, expiry_hours, now_hours)
+                .upload_range(keys, op, first, count, seal, now_hours)
                 .await
             {
                 Ok(remaining) => {
@@ -244,8 +268,9 @@ impl Client {
                 }
                 let first = state.next_index.max(s.next_index);
                 state.next_index = first + count;
+                let seal = |j| keys.sealed_entry(j, expiry_hours);
                 let remaining = self
-                    .upload_range(keys, &op, first, count, expiry_hours, now_hours)
+                    .upload_range(keys, &op, first, count, &seal, now_hours)
                     .await?;
                 state.ranges.push(Range {
                     server_id: hex::encode(op.server_id),

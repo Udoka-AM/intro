@@ -9,6 +9,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+ed25519-dalek.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 intro-core.workspace = true
 rusqlite.workspace = true

@@ -52,23 +52,50 @@ pub struct IntroKeys {
     root: Zeroizing<[u8; 64]>,
     handle_key: SigningKey,
     seal_secret: Zeroizing<[u8; 32]>,
+    handle_index: u32,
 }
 
 impl IntroKeys {
     /// Derives the keys from a wallet seed (32 to 252 bytes, as ZIP 32
     /// allows). SPEC § Address derivation.
     pub fn from_seed(seed: &[u8]) -> Result<Self, SeedError> {
+        Self::from_seed_at(seed, 0)
+    }
+
+    /// The keys of handle `handle_index` (SPEC § 22, Handle rotation).
+    /// Handle 0 is [`IntroKeys::from_seed`]; handle `h ≥ 1` replaces `root`
+    /// with `BLAKE2b-512("TachyonIntroHRot", root ‖ I2LEOSP_32(h))`, so it
+    /// has its own handle key, seal secret and address indices.
+    pub fn from_seed_at(seed: &[u8], handle_index: u32) -> Result<Self, SeedError> {
         if !(32..=252).contains(&seed.len()) {
             return Err(SeedError);
         }
-        let root = Zeroizing::new(blake2b_512(p::ROOT, &[seed]));
+        let mut root = Zeroizing::new(blake2b_512(p::ROOT, &[seed]));
+        if handle_index != 0 {
+            root = Zeroizing::new(blake2b_512(
+                crate::rotation::HANDLE_ROTATE,
+                &[&root[..], &handle_index.to_le_bytes()],
+            ));
+        }
         let hk = Zeroizing::new(blake2b_256(p::HANDLE_KEY, &[&root[..]]));
         let seal_secret = Zeroizing::new(blake2b_256(p::SEAL_SECRET, &[&root[..]]));
         Ok(IntroKeys {
             handle_key: SigningKey::from_bytes(&hk),
             root,
             seal_secret,
+            handle_index,
         })
+    }
+
+    /// Which handle these keys belong to (0 unless rotated). SPEC § 22.
+    pub fn handle_index(&self) -> u32 {
+        self.handle_index
+    }
+
+    /// This handle's `root`, for the optional modes' derivations (split
+    /// masks, epoch keys). Secret.
+    pub(crate) fn root(&self) -> &[u8; 64] {
+        &self.root
     }
 
     /// The public handle: verification key and seal secret.

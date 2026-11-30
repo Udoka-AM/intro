@@ -87,6 +87,29 @@ mitigations:
 - spreading each recipient over several operators, which limits how much
   of a recipient any one operator can affect.
 
+**Scope of (a): first contact only.** The public-handle leak affects
+**first-contact payments only**. An operator that opens an entry learns
+`ek`, and so `tag_0 = H(ek)`, which locates the opening transaction. Every
+later payment on that channel is tagged `tag_i = H(K, i)`, where
+`K = KEM.Decaps(dk, c)` is known only to the sender and the recipient. The
+operator has `ek` but not `dk`, and it never sees the sender's `K`, so it
+cannot compute any `tag_i` for `i > 0`. Nor can it link later payments to
+the first one, or to the handle. What leaks is "handle H received a first
+contact at time T", once per sender.
+
+**Optional modes (§ 20–22).** Three opt-in modes address parts of (a)–(c).
+None is needed for v0, and they can be combined.
+
+| Mode | (a) public handle readable | (b) transferable proof | (c) double-serving |
+|---|---|---|---|
+| **Split mode** (§ 20) | **Fixed against any single operator**: each operator holds one XOR share. Not against two colluding operators of a pair. | Not addressed. | **Prevented** for one misbehaving operator: operator 2 serves each index once. Operator 1 issuing a second ticket yields **signed evidence** held by operator 2. Two colluding operators can still double-serve. |
+| **Epoch subkeys** (§ 21) | Not addressed. | **Fixed for ended epochs** once the recipient releases the epoch secret: anyone can then forge such entries. **Not** for the live epoch, **not** against a holder who timestamped the entry during the epoch, and **not** for operator-signed fetch receipts (issue #2), which use the operator's key. | Not addressed. |
+| **Handle rotation** (§ 22) | **Limits** it: an operator that learned one handle cannot read the next one's entries. If the new handle is also posted publicly, it is readable again. | Limits it to the handle in use when the entry was fetched. | Not addressed. |
+
+Split mode has a cost: if either operator of a pair is down, that pair
+serves nothing (§ 20). Restore from seed keeps working with all three
+modes (§ 20, § 22).
+
 ## 3. Terms and roles
 
 The book's terms are used exactly:
@@ -663,3 +686,478 @@ with their sources:
   signatures and strict verification.
 - **ChaCha20-Poly1305**: RFC 8439 § 2.8.2 and Appendix A.5, encryption and
   decryption.
+
+## 20. Optional: split mode for public handles
+
+*Proposed by Phantom (Udoka-AM) on the
+[forum thread](https://forum.zcashcommunity.com/t/59759). Opt-in, for
+handles that are posted publicly (donation pages and the like). Code:
+`intro_core::split`, `intro_core::wire_ext`, `intro-server` `server/ext.rs`
+and `store/ext.rs`, `intro-client` `client/split.rs`. Testnet only; needs
+human crypto review.*
+
+### Shares
+
+The recipient splits each sealed entry (§ 9) into two XOR shares and
+uploads one to each of the two operators of a **pair**:
+
+```text
+mask_i  = first 1312 bytes of  BLAKE2b-512("TachyonIntroSplM", root ‖ I2LEOSP_32(i) ‖ I2LEOSP_32(j)),  j = 0, 1, …, 20
+share_1 = mask_i                        → operator 1
+share_2 = sealed_i ⊕ mask_i             → operator 2
+sealed_i = share_1 ⊕ share_2
+```
+
+`mask_i` is derived from `root` (the per-handle root of § 22), so a
+restored wallet re-derives the same shares. Each share alone is uniformly
+distributed to anyone without `root`. An operator that knows the public
+handle, and so the seal key, still cannot open its share: it needs the
+other operator's share as well.
+
+### Slots
+
+Operators never see indices. Each index's shares are stored under an
+opaque **slot**:
+
+```text
+slot_key = BLAKE2b-256("TachyonIntroSlKy", root)
+slot_i   = BLAKE2b-256("TachyonIntroSlot", slot_key ‖ I2LEOSP_32(i))
+```
+
+Uploads, tickets, status and evidence all carry slots, never indices. A
+slot is pseudorandom to anyone without `slot_key`, so a sender who sees a
+ticket learns nothing about how many addresses have been handed out, and
+operators cannot tell which of Bob's indices a share belongs to. Operator 1
+serves shares in **upload order**, so serving order still follows Bob's
+index order. Only the recipient maps slots back to indices: it recomputes
+`slot_i` for every index below its known high-water mark, then continues
+until every reported slot is found or `DEFAULT_SLOT_GAP` (4096) indices in
+a row match none (`IntroKeys::locate_slots`). Recovery (§ 15) is otherwise
+unchanged: it works on the indices the slots map to.
+
+**Masks are never reused.** Both operators MUST refuse a split upload that
+contains a slot they already hold for the handle, whether served or not,
+or a slot repeated within the upload. They answer SlotReused (error code
+12) and store nothing from that upload. The reason: two second shares
+under one mask, `sealed ⊕ mask` and `sealed' ⊕ mask`, XOR to
+`sealed ⊕ sealed'`, and the mask cancels out. Operator 2 would then hold
+two sealed entries XORed together, and with the public handle it could
+start to separate them. One share under one mask is a one-time pad; two are
+not. Slot uploads are therefore **append-only per slot**. A wallet that
+lost its state and re-uploads an index is refused, not silently accepted.
+
+### Coordination: tickets
+
+Without coordination, the two operators would each serve "the next
+unserved share", and a sender who fetched from operator 1 only would push
+the operators out of step. Every later sender would then get mismatched
+halves. Operator 1 therefore names the slot, in a **ticket** signed under
+its `operator_pubkey` from the signed Server List:
+
+```text
+msg    = "TachyonIntro_Tkt" ‖ VERSION ‖ NETWORK ‖ issuer ‖ redeemer ‖ handle_id ‖ slot[32] ‖ nonce[16]
+ticket = issuer[32] ‖ redeemer[32] ‖ handle_id[32] ‖ slot[32] ‖ nonce[16] ‖ sig[64]      (208 bytes)
+```
+
+`issuer` is operator 1's `server_id` and `redeemer` is operator 2's.
+`nonce` is fresh randomness per ticket.
+
+**Fetch:**
+
+1. Alice ranks the operators for `handle_id` (§ 12) and sends `SplitFetch`
+   to them in order. `SplitFetch` carries the same proof of work as Fetch
+   (§ 11), bound to that operator.
+2. The operator that is operator 1 for the handle runs the checks of § 11
+   in the same order. Then, in one transaction, it takes the oldest unserved
+   slot (upload order), erases `share_1`, keeps the ticket, and answers `Share1`:
+   `share_1 ‖ ticket`. An operator that is not operator 1 for the handle
+   answers UnknownHandle, and Alice tries the next one.
+3. Alice sends `SplitRedeem(ticket)` to the operator named by `redeemer`.
+   Operator 2 MUST check that the ticket names it, that it holds `slot`
+   for `handle_id`, that `issuer` is the peer the recipient registered for
+   that slot, and that `sig` verifies strictly under the `peer_pubkey`
+   registered in the upload. It then serves `share_2` for that slot **at
+   most once**, in one transaction, and keeps the ticket.
+4. Alice computes `sealed = share_1 ⊕ share_2` and runs the checks of § 7,
+   or of § 21 for an epoch-signed entry.
+
+Operator 2 needs no proof of work, because every valid ticket already cost
+one at operator 1.
+
+**Redeemed slot.** Operator 2 MUST NOT serve a slot twice, **even for
+the identical ticket**. Otherwise operator 1 could replay a sender's
+ticket and read that sender's entry without leaving evidence. It answers
+`TicketUsed(earlier_ticket)`. The cost is that a sender whose connection
+drops after operator 2 commits loses that entry.
+
+**Double-serve evidence.** If a ticket arrives for an already-redeemed
+slot and it **differs** from the stored one, operator 2 MUST keep the
+pair. Two valid tickets from one issuer for one `(handle_id, slot)` with
+different signed messages are **signed evidence** that operator 1 issued
+two tickets for one slot, which it MUST NOT do. Anyone with the issuer's
+`operator_pubkey` from the signed list can check them
+(`DoubleServeEvidence::verify`). Operator 2 returns stored evidence to the
+recipient in `SplitStatusOK`. Neither the recipient nor operator 2 can
+frame operator 1: they cannot forge its signature, and uploads are
+append-only per slot, so one slot never holds two shares at operator 1. If a dishonest operator 1 reuses the *same* nonce for both
+senders, the second sender is still refused, so the double-serve is still
+prevented, but the conflict cannot be pinned on operator 1 rather than
+operator 2.
+
+**What one misbehaving operator can do:**
+
+| Who | Can | Cannot |
+|---|---|---|
+| Operator 1 alone (knows the public handle) | Read an entry by redeeming its own ticket. That burns the entry: no honest sender ever uses it, so there is no first contact to recognize. If it then serves the same slot to a sender, that sender is refused and operator 2 holds evidence. Withhold, as in v0. | Read an entry that an honest sender uses. Hand two senders the same address. |
+| Operator 2 alone | Withhold, which burns the entries operator 1 has already served. | Read anything: it holds only `share_2`. Serve without a ticket. |
+| Both, colluding | Everything a v0 operator with a public handle can: read entries, double-serve. | Forge entries (§ 7). |
+
+**Griefing senders.** A sender that fetches `share_1` and never redeems
+burns one slot per proof of work and rate-limit token, exactly like a v0
+fetch (§ 11). It cannot get `share_2` without a ticket, cannot alter or
+forge a ticket, cannot redeem one twice, and cannot desynchronize the two
+operators, because operator 2 serves only the named slot. Its activity
+never creates evidence against operator 1. A late redemption of a genuine
+ticket still works, once.
+
+### Placement and availability
+
+Pairs are formed in rank order (§ 12). Operator 1 is the next operator
+whose list entry has a real `operator_pubkey`: a legacy entry cannot sign
+tickets, and an operator without a configured operator key refuses role 1.
+Operator 2 is the next operator after it. The recipient uploads to
+operator 2 **first**, so operator 1 never serves a share whose other half
+is missing. Then it uploads to operator 1. Several pairs MAY be used, with
+disjoint index ranges. A failed upload burns its indices (§ 8). A handle has
+one role per operator.
+
+**Availability trade-off.** A pair serves an entry only if **both** its
+operators are up:
+
+- if operator 1 is down, the pair serves nothing, and senders move on;
+- if operator 2 is down, every sender that reaches operator 1 burns one
+  slot there before failing over.
+
+With `P` pairs whose operators are each up with probability `p`, a sender
+succeeds with probability `1 − (1 − p²)^P`, against `1 − (1 − p)^R` for v0
+with `R` single operators. Recipients SHOULD use at least two pairs, and
+SHOULD watch `SplitStatus` at operator 1 for served slots that operator 2
+never redeemed (burnt by an outage or by griefing).
+
+### Alternative: 2-of-3 Shamir
+
+Splitting each sealed entry 2-of-3 (Shamir over GF(2⁸), byte by byte, so
+each share is 1312 bytes) across three operators:
+
+- **Availability.** Survives any one operator down: a pair-equivalent
+  succeeds with probability `p³ + 3p²(1 − p)`, against `p²` for XOR.
+- **Confidentiality.** **Any two** of the three can collude to read every
+  entry and to double-serve. That is three collusion pairs instead of one,
+  so the trust assumption is strictly weaker. A public-handle recipient
+  then depends on no two of three operators colluding, instead of on one
+  named pair.
+- **Coordination.** It still needs tickets. The first operator to serve
+  issues a ticket redeemable at either of the other two. Each slot must be
+  served at most once *across* the other two, so they must share redemption
+  state, or the ticket must name exactly one redeemer, in which case the
+  third operator only adds availability for operator 1's role. Evidence
+  works as here.
+- **Cost.** 50% more storage, and one more operator per handle.
+
+This prototype implements XOR 2-of-2. It is the simpler scheme, and its
+collusion set is one named pair. 2-of-3 is the better choice if
+availability matters more than collusion resistance (open question 20.2).
+
+### Recovery and receipts
+
+`SplitStatus` (signed by the handle key, bound to the operator and fresh,
+like § 14) returns the role, `held` (shares ever uploaded), `remaining`,
+the served **slots** in serving order, and at operator 2 the stored
+evidence. The recipient maps the slots to indices (§ 20, Slots). Those
+indices share the address index space with v0, so recovery (§ 15) takes
+the union of v0 and split-mode served indices
+(`Client::split_served_everywhere`). Split mode contributes one past the
+highest served index to the high-water mark. Unserved split indices need
+no lookup: no sender holds them.
+
+**Fetch receipts** (issue #2, separate work) compose per share: each
+operator signs a receipt over the digest of the bytes *it* served (`share_1`
+or `share_2`), so the receipt format applies unchanged to `Share1` and
+`Share2`. Tickets and receipts are separate statements: a ticket proves
+issuance of a slot, a receipt proves service to one fetch.
+
+### Wire
+
+Same framing as § 18. Requests `0x08–0x0b` and responses `0x18–0x1b`;
+`0x10` (Uploaded) and `0x1f` (Error) are shared with v0. Error codes are
+v0's, plus **12 SlotReused**: the upload repeats a slot already held, or a
+slot twice.
+
+```text
+SplitUpload   = 0x08 ‖ version ‖ vk[32] ‖ server_id[32] ‖ role u8 ‖ peer_id[32] ‖ peer_pubkey[32]
+                ‖ issued_hours u32 ‖ count u16 ‖ (slot[32] ‖ share[1312])[count] ‖ sig[64]
+                sig = Ed25519.Sign(handle_sk, "TachyonIntro_SpU" ‖ (SplitUpload up to sig))
+SplitFetch    = 0x09 ‖ version ‖ handle_id[32] ‖ hour u32 ‖ nonce u64           (PoW as § 11)
+SplitRedeem   = 0x0a ‖ version ‖ ticket[208]
+SplitStatus   = 0x0b ‖ version ‖ vk[32] ‖ server_id[32] ‖ issued_hours u32 ‖ sig[64]
+                sig = Ed25519.Sign(handle_sk, "TachyonIntro_SpS" ‖ (SplitStatus up to sig))
+
+Share1        = 0x18 ‖ share[1312] ‖ ticket[208]
+Share2        = 0x19 ‖ share[1312]
+TicketUsed    = 0x1a ‖ earlier_ticket[208]
+SplitStatusOK = 0x1b ‖ role u8 ‖ held u32 ‖ remaining u32 ‖ n u32 ‖ served_slot[n][32]
+                ‖ m u16 ‖ (first_ticket[208] ‖ second_ticket[208])[m]
+```
+
+`role` is 1 for `share_1` and 2 for `share_2`. `peer_id` and `peer_pubkey`
+name the other operator of the pair. Operator 2 uses `peer_pubkey` to check
+tickets; it is the key the recipient read from the signed list. Operator
+refusals:
+
+- a role-1 upload without an operator key, a peer equal to itself, or a
+  role change: BadRequest;
+- a ticket not naming this operator, from an unregistered issuer, or with
+  a bad signature: BadSignature;
+- a ticket for a slot this operator does not hold: BadRequest;
+- a slot already held, or repeated within the upload: SlotReused, and the
+  whole upload is refused;
+- `SplitFetch` at an operator that is not operator 1 for the handle, or
+  `SplitRedeem` at one that is not operator 2: UnknownHandle.
+
+Tested end to end in `crates/intro-client/tests/public_handles.rs`:
+
+- `split_honest_flow`
+- `split_double_serve_detected`, with both orders, plus a replay that is
+  not counted as evidence
+- `split_griefing_sender`
+- `split_one_operator_down`, with two pairs
+- `split_slot_reuse_refused`: at each operator, served and unserved slots
+  and a mixed batch are refused, and recovery maps served slots back to
+  indices
+
+Vectors: `vectors/public_handles.json` (`split`).
+
+### Open questions for Valar
+
+- **20.1** Is "a single operator can't read a public handle's entries; a
+  colluding pair can" an acceptable bar for public handles, or should
+  public handles wait for an oblivious fetch or ZK authenticity (§ 16)?
+- **20.2** XOR 2-of-2 or Shamir 2-of-3: which matters more for donation
+  pages, availability or a single named collusion pair?
+- **20.3** Is mapping slots back to indices by search acceptable for
+  recovery (two BLAKE2b evaluations per index, bounded by the high-water
+  mark plus a gap of 4096), or should the wallet-state ciphertext carry the
+  split ranges?
+
+## 21. Optional: epoch subkeys for deniability
+
+*Proposed by Phantom (Udoka-AM) on the forum thread, after OTR's published
+MAC keys. Opt-in. Code: `intro_core::epoch`, `intro_core::wire_ext`,
+`intro-server` `server/ext.rs`, `intro-client` `client/epoch.rs`. Testnet
+only; needs human crypto review.*
+
+### Keys and entries
+
+```text
+EPOCH_HOURS  = 168 (one week)                    epoch(h) = h / EPOCH_HOURS      end(e) = (e + 1) · EPOCH_HOURS
+epoch_sk_e   = Ed25519 key with seed BLAKE2b-256("TachyonIntro_EpK", root ‖ I2LEOSP_32(e))
+cert_e       = Ed25519.Sign(handle_sk, "TachyonIntro_EpC" ‖ VERSION ‖ NETWORK ‖ handle_id ‖ I2LEOSP_32(e) ‖ epoch_vk_e)
+entry epoch  = e = epoch(expiry_hours − 1)
+entry sig    = Ed25519.Sign(epoch_sk_e, "TachyonIntro_EpE" ‖ VERSION ‖ NETWORK ‖ handle_id ‖ I2LEOSP_32(e)
+                                         ‖ pk ‖ ek ‖ I2LEOSP_32(expiry_hours))
+```
+
+The entry layout of § 7 is unchanged (1284 bytes, sealed to 1312). Only
+the signer and the signed message differ, and the distinct context
+`TachyonIntro_EpE` keeps the two kinds of signature apart. An entry's epoch
+is **defined by its expiry**: it is the epoch containing the entry's last
+valid hour. So **an entry's expiry never exceeds its epoch's end**
+(`expiry_hours ≤ end(e)`), by construction. A recipient who wants entries
+to outlive the epoch signs them under the next epoch's key, whose
+certificate must already be published. `Client::publish_epoch_entries`
+caps expiry at the current epoch's end.
+
+### Sender checks
+
+A sender MUST verify **within the epoch**, and MUST check all of the
+following (`verify_epoch_entry`):
+
+1. `now < expiry_hours`, which with the rule above gives `now < end(e)`;
+2. a certificate for `e` exists and verifies strictly under the handle's
+   `vk`;
+3. the operator does not report `e`'s secret as released;
+4. the entry signature verifies strictly under the certified `epoch_vk`;
+5. the `ek` modulus check of § 7.
+
+The sender gets the certificate from the operator that served the entry
+(`EpochQuery`). An operator cannot forge a certificate. If it lies that an
+epoch is released, that is withholding. If it hides a release, nothing
+changes, because by then every entry of the epoch has expired for senders.
+
+### Release: where secrets are published
+
+After the epoch, the recipient sends `EpochPublish` with the epoch secret.
+Operators MUST refuse it before `end(e) + RELEASE_DELAY_HOURS`
+(`RELEASE_DELAY_HOURS = 2`, more than the allowed clock skew of one hour),
+and MUST check that the secret derives the certified key. From then on,
+**operators expose released secrets with the epoch's status** through
+`EpochQuery`, which is public and needs no signature. `EpochInfo` lists, for
+each of the handle's most recent 64 epochs, the certificate and a
+`released` flag, followed by the secret when the flag is set. Anyone can
+fetch it, so anyone can then forge entries for that epoch.
+
+Operators cannot release early on the recipient's behalf. Handing them a
+secret ahead of time would let them forge live entries. So **release waits
+for the recipient to come online**: deniability for an epoch starts when
+the recipient next runs `Client::release_epochs`, not at the epoch's end.
+Operators also refuse certificates more than four epochs ahead, and a
+second, different certificate for a stored epoch (IndexOverlap).
+
+### What it does and does not give
+
+- **Old entries stop being evidence.** After release, a forged entry for
+  epoch `e` verifies exactly like a genuine one, so a signed entry no longer
+  proves that `(pk, ek)` was the handle's (§ 2 (b), § 13). Senders are not
+  fooled by forgeries: every epoch-`e` entry has expired for them by
+  release time.
+- **Not the live epoch.** Until release, an entry is transferable proof,
+  as in v0.
+- **Not against timestamping.** A holder that commits to the entry
+  during the epoch (for example by posting its hash publicly) can later
+  show it existed before release. This is the standard OTR limitation.
+- **Not operator-signed fetch receipts** (issue #2). They are signed by the
+  operator's key, not by an epoch key, so they remain evidence that a sender
+  fetched an address of the handle at a given hour.
+- **Certificates stay public.** `cert_e` only says "this epoch key was the
+  handle's". Once the secret is released, that links nothing.
+- **Cost.** One public `EpochQuery` per fetch, one certificate upload per
+  operator per epoch, a release per epoch, and entries that live at most
+  one epoch, which means more frequent refills.
+
+### Wire
+
+```text
+EpochPublish  = 0x0c ‖ version ‖ vk[32] ‖ server_id[32] ‖ issued_hours u32 ‖ cert[100]
+                ‖ has_secret u8 ‖ [epoch_secret[32]] ‖ sig[64]
+                cert = I2LEOSP_32(epoch) ‖ epoch_vk[32] ‖ cert_sig[64]
+                sig  = Ed25519.Sign(handle_sk, "TachyonIntro_EpP" ‖ (EpochPublish up to sig))
+EpochQuery    = 0x0d ‖ version ‖ handle_id[32]
+
+EpochInfo     = 0x1c ‖ n u16 ‖ (cert[100] ‖ released u8 ‖ [epoch_secret[32]])[n]      oldest first, n ≤ 64
+EpochAccepted = 0x1d ‖ released u8
+```
+
+Operator refusals:
+
+- a bad certificate, signature or secret: BadSignature;
+- an early release: StaleTime;
+- a certificate too far ahead: BadRequest;
+- a conflicting certificate: IndexOverlap;
+- no epochs for the handle: UnknownHandle.
+
+Epoch mode composes with split mode: the shares are of the epoch-signed
+sealed entry, and the sender checks it against the certificate held by
+either operator of the pair.
+
+Tested in `intro_core::epoch` (`verification_in_epoch`,
+`forgery_after_release`), in `intro-server` (`epoch_publish_rules`), and end
+to end (`epoch_subkeys_end_to_end`). Vectors: `vectors/public_handles.json`
+(`epoch`).
+
+### Open questions for Valar
+
+- **21.1** Is deniability for *ended* epochs worth the cost before ZK or
+  designated-verifier authenticity (§ 16), given the timestamping caveat?
+- **21.2** What epoch length? A shorter epoch means a smaller live window
+  but more frequent refills and releases. One week is a guess.
+- **21.3** Can the wallet-state ciphertext, or the payment protocol, carry
+  a "release pending" marker, so a restored wallet releases ended epochs
+  promptly?
+
+## 22. Optional: handle rotation
+
+*In answer to ZEC.Guide's question on the forum thread: is the public-handle
+problem only about the first payment, and would rotating the handle be
+enough for v0 without breaking restore from seed? Code: `IntroKeys::from_seed_at`,
+`intro_core::rotation`, `RecipientState::rotate`, `Client::scan_handles`.
+Testnet only; needs human crypto review.*
+
+**First payment only.** Yes: see § 2. An operator that reads a public
+handle's entries learns `tag_0` for each first contact, never `tag_i` for
+later payments, because those depend on `K`.
+
+### Derivation
+
+Handles are derived from the seed by a **handle index** `h`:
+
+```text
+root_0 = root                                                    (§ 6: every v0 handle is handle 0)
+root_h = BLAKE2b-512("TachyonIntroHRot", root ‖ I2LEOSP_32(h))    for h ≥ 1
+```
+
+Everything in § 5, § 6, § 20 and § 21 is then derived from `root_h` in
+place of `root`: the handle key, the seal secret, address indices from 0,
+the split masks and the epoch keys. Each handle has its **own address index
+space**, so its addresses and `tag_0`s are unrelated to the other handles'.
+Handle 0 is unchanged from v0, so existing handles, state and vectors stay
+valid.
+
+**Rotating** means moving to handle `h + 1`: a new `vk`, `handle_id` and
+seal secret, starting at index 0. Operators see an unrelated `handle_id`.
+The old handle is **not revoked**: its uploaded entries stay fetchable until
+they are served or expire. The recipient MAY keep refilling it during a
+transition, and stops when it is retired. `RecipientState` records
+`handle_index`.
+
+### Restore: gap-limited scan
+
+A wallet restored from the seed scans handle indices `h = 0, 1, 2, …` and
+**stops after `gap` consecutive unused handles** (default 3), the way BIP 44
+wallets scan accounts (`HandleScan`). Handle `h` counts as used if either:
+
+- any operator knows it: `Status` or `SplitStatus` signed by
+  `handle_sk_h` is answered with anything but UnknownHandle; or
+- one of its first `probe` addresses (default 8) has a first-contact
+  record, for when operators have forgotten the handle.
+
+Each used handle is then recovered exactly as in § 15, in its own index
+space. A recipient who skips more than `gap` handle indices in a row makes
+the later ones invisible to a default restore. Wallets MUST rotate one
+index at a time. The wallet-state ciphertext SHOULD carry the highest
+handle index (open question 22.2).
+
+**Cost.** Each probed handle costs one Status and one SplitStatus per
+operator, plus up to `probe` first-contact lookups for unused handles, so
+`(used + gap)` handles in all.
+
+### Is rotation enough for v0?
+
+- **It limits the leak; it does not close it.** If the new handle is also
+  posted publicly, operators read it too. Rotation then splits the
+  operator's view into per-handle periods that are unlinkable from the
+  service side. The public page itself still links them.
+- It bounds the damage of a handle that leaked, and caps how many first
+  contacts can be tied to one handle.
+- Combined with split mode, it is the cheapest complete answer for
+  donation pages: split mode stops a single operator reading, and rotation
+  limits a colluding pair to one period.
+- It does not break restore from seed: the scan above.
+
+Tested in `intro_core::rotation` (`derivation`, `gap_limit`) and end to end
+in `restore_across_two_rotations`:
+
+- handles 0 → 1 → 2, with payments on each;
+- the retired handle 0 keeps serving after the rotation;
+- restore finds all three handles and every channel, both through
+  operators and, with blank operators, through first-contact probing.
+
+Vectors: `vectors/public_handles.json` (`rotation`).
+
+### Open questions for Valar
+
+- **22.1** Where does the handle index sit in ZIP 32? Is a per-handle
+  `root_h` the right shape, or should handles be ZIP 32 accounts?
+- **22.2** Can the wallet-state ciphertext carry the highest handle index,
+  so restore never depends on the gap?
+- **22.3** Is a gap of 3 handles and a probe of 8 addresses an acceptable
+  PIR budget per restore?
